@@ -32,6 +32,7 @@ CONF_DIR="/usr/local/etc/xray"
 CONF="${CONF_DIR}/config.json"
 XRAY_BIN="/usr/local/bin/xray"
 INSTALL_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
+LOG_DIR="/var/log/xray"
 
 SYSCTL_FILE="/etc/sysctl.d/99-zz-dokodemo.conf"
 UNIT_DROPIN_DIR="/etc/systemd/system/xray.service.d"
@@ -246,7 +247,7 @@ backup_conf() {
 }
 
 ensure_conf() {
-    mkdir -p "$CONF_DIR" /var/log/xray
+    mkdir -p "$CONF_DIR"
     [[ -f "$CONF" ]] || echo '{}' > "$CONF"
 
     if config_is_foreign; then
@@ -271,7 +272,6 @@ if not isinstance(c, dict):
 c["log"] = {
     "loglevel": "warning",
     "access": "none",
-    "error": "/var/log/xray/error.log",
 }
 
 c["policy"] = {
@@ -557,6 +557,36 @@ else:
 # Install Xray
 # =============================================================================
 
+# Xray's installer runs the service as its own user ("xray"; older ones "nobody"), but
+# "xray run -test" is run here as root and creates any log file the config names, root-owned
+# and mode 0600, which the service then cannot open ("error.log: permission denied"). Hand the
+# log directory back to the service user and make sure it can read the config.
+fix_xray_perms() {
+    local u g
+    u="$(systemctl show -p User --value xray 2>/dev/null)"
+    [[ -n "$u" && "$u" != root ]] || return 0
+    g="$(id -gn "$u" 2>/dev/null)" || return 0
+    [[ ! -d "$LOG_DIR" ]] || chown -hR "$u:$g" "$LOG_DIR" 2>/dev/null
+    if [[ -f "$CONF" ]] && command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid="$u" --regid="$g" --clear-groups test -r "$CONF" 2>/dev/null || chmod 644 "$CONF"
+    fi
+}
+
+# The installer and the release it fetches both come from GitHub, which does not answer
+# reliably from everywhere: try a few times before giving up.
+run_xray_installer() {
+    local script try
+    script="$(curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 "$INSTALL_URL")" || script=""
+    for try in 1 2 3; do
+        [[ -n "$script" ]] && bash -c "$script" @ install && return 0
+        (( try < 3 )) || break
+        warn "Xray install attempt ${try}/3 failed; retrying..."
+        sleep $((try * 5))
+        script="$(curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 "$INSTALL_URL")" || script=""
+    done
+    return 1
+}
+
 install_xray() {
     if [[ -x "$XRAY_BIN" ]]; then
         msg "Xray present: $("$XRAY_BIN" version 2>/dev/null | head -1)"
@@ -566,12 +596,12 @@ install_xray() {
     hdr "Installing Xray core"
 
     command -v curl >/dev/null || {
-        apt-get update -qq &&
-        apt-get install -y curl
+        apt-get -o DPkg::Lock::Timeout=300 update -qq
+        apt-get -o DPkg::Lock::Timeout=300 install -y curl
     }
 
-    bash -c "$(curl -L "$INSTALL_URL")" @ install || {
-        err "Xray install failed."
+    run_xray_installer || {
+        err "Xray install failed (could not download from GitHub?). Run this again."
         return 1
     }
 
@@ -595,8 +625,10 @@ apply() {
     if ! "$XRAY_BIN" run -test -config "$CONF" >/dev/null 2>&1; then
         err "Config failed validation — service NOT restarted."
         "$XRAY_BIN" run -test -config "$CONF" 2>&1 | tail -10
+        fix_xray_perms
         return 1
     fi
+    fix_xray_perms
 
     msg "Config syntax is valid."
 
@@ -1157,8 +1189,8 @@ menu() {
 need_root
 
 command -v python3 >/dev/null || {
-    apt-get update -qq &&
-    apt-get install -y python3
+    apt-get -o DPkg::Lock::Timeout=300 update -qq
+    apt-get -o DPkg::Lock::Timeout=300 install -y python3
 }
 
 CMD="${1:-menu}"

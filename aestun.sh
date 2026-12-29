@@ -291,14 +291,30 @@ fmt_dur() { # SECONDS -> Xd Yh Zm
 }
 
 # --------------------------------------------------------------------- dependencies
+# apt_install LOG PKG... — apt that survives the usual failures on a fresh server: the lock
+# held by automatic updates (waited for), a mirror hiccup, an interrupted dpkg.
+apt_install() {
+  local log="$1" try; shift
+  : >"$log"
+  for try in 1 2 3; do
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=3 update >>"$log" 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=3 \
+      install -y "$@" >>"$log" 2>&1 && return 0
+    (( try < 3 )) || break
+    warn "apt attempt ${try}/3 failed; retrying..."
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a >>"$log" 2>&1
+    sleep $((try * 5))
+  done
+  return 1
+}
+
 ensure_deps() {
   local miss=()
   command -v ip >/dev/null 2>&1 || miss+=(iproute2)
   command -v ping >/dev/null 2>&1 || miss+=(iputils-ping)
   if ((${#miss[@]})); then
     warn "Installing prerequisites: ${miss[*]}"
-    apt-get update -y >/dev/null 2>&1 || true
-    apt-get install -y "${miss[@]}" >/dev/null 2>&1 || warn "Auto-install failed; install manually: ${miss[*]}"
+    apt_install /tmp/aestun-apt.log "${miss[@]}" || warn "Auto-install failed; install manually: ${miss[*]}"
   fi
   # jq is optional (nicer JSON parsing); install quietly if possible, ignore failure
   command -v jq >/dev/null 2>&1 || apt-get install -y jq >/dev/null 2>&1 || true
@@ -1497,6 +1513,44 @@ EOF
   pause
 }
 
+ZAP_REPO="https://github.com/bol-van/zapret"
+
+# zap_fetch — put the zapret sources in ZAPRET_DIR. Downloads aside and moves into place, so a
+# dropped connection never leaves half a tree that every later run would trip over. Uses git,
+# and the tarball when git cannot get through; three rounds.
+zap_fetch() {
+  if [[ -f "${ZAPRET_DIR}/nfq/Makefile" ]]; then
+    if [[ -d "${ZAPRET_DIR}/.git" ]]; then
+      warn "Repo present; updating..."
+      GIT_TERMINAL_PROMPT=0 timeout --foreground 120 git -C "$ZAPRET_DIR" pull --ff-only >/dev/null 2>&1 \
+        || warn "could not update; using the copy already here."
+    fi
+    return 0
+  fi
+  local tmp="${ZAPRET_DIR}.download" log=/tmp/zapret-download.log try
+  : >"$log"
+  for try in 1 2 3; do
+    rm -rf "${tmp:?}"; mkdir -p "$tmp" || return 1
+    msg "Downloading zapret (attempt ${try}/3)..."
+    if ! GIT_TERMINAL_PROMPT=0 timeout --foreground 300 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 \
+         clone --depth 1 "$ZAP_REPO" "$tmp/src" >>"$log" 2>&1; then
+      rm -rf "${tmp:?}/src"; mkdir -p "$tmp/src"
+      curl -fsSL --connect-timeout 20 --max-time 300 -o "$tmp/zapret.tar.gz" \
+           "${ZAP_REPO}/archive/refs/heads/master.tar.gz" >>"$log" 2>&1 \
+        && tar -xzf "$tmp/zapret.tar.gz" -C "$tmp/src" --strip-components=1 >>"$log" 2>&1
+    fi
+    [[ -f "$tmp/src/nfq/Makefile" ]] && break
+    (( try < 3 )) && sleep $((try * 5))
+  done
+  if [[ ! -f "$tmp/src/nfq/Makefile" ]]; then
+    tail -n 5 "$log"; rm -rf "${tmp:?}"; return 1
+  fi
+  # Whatever is there without sources is a broken earlier attempt: keep it aside, do not delete.
+  [[ ! -e "$ZAPRET_DIR" ]] || mv "$ZAPRET_DIR" "${ZAPRET_DIR}.broken.$(date +%s)" || return 1
+  mv "$tmp/src" "$ZAPRET_DIR" || return 1
+  rm -rf "${tmp:?}"
+}
+
 # zap_install [quiet] — build nfqws from source. With "quiet" it never pauses and returns a
 # status instead, so the installer can run it as one step of the wizard.
 zap_install() {
@@ -1506,21 +1560,13 @@ zap_install() {
   hdr "Install zapret (builds nfqws from source)"
   # Upstream zapret ships NO prebuilt binaries in the git tree, so we build nfqws.
   ensure_deps
-  export DEBIAN_FRONTEND=noninteractive
-  msg "Installing build dependencies..."
-  apt-get update -y >/dev/null 2>&1 || true
-  if ! apt-get install -y git iptables build-essential zlib1g-dev \
-        libnetfilter-queue-dev libnfnetlink-dev libmnl-dev libcap-dev >/dev/null 2>&1; then
-    err "Failed to install build dependencies (apt)."; $_p; return 1
-  fi
+  msg "Installing build dependencies (waits if another apt is running)..."
+  # A failure here is not final: what is needed may already be present, so still try to build.
+  apt_install /tmp/zapret-apt.log git curl iptables build-essential zlib1g-dev \
+      libnetfilter-queue-dev libnfnetlink-dev libmnl-dev libcap-dev \
+    || warn "apt could not install every build dependency (details: /tmp/zapret-apt.log)."
 
-  if [[ -d "$ZAPRET_DIR/.git" ]]; then
-    warn "Repo present; updating..."; ( cd "$ZAPRET_DIR" && git pull --ff-only ) >/dev/null 2>&1 || warn "git pull failed (continuing)."
-  else
-    msg "Cloning zapret..."
-    git clone --depth 1 https://github.com/bol-van/zapret "$ZAPRET_DIR" \
-      || { err "git clone failed (no route to GitHub from this server?)."; $_p; return 1; }
-  fi
+  zap_fetch || { err "Could not download zapret (no route to GitHub from this server?). Retry from menu 'z'."; $_p; return 1; }
 
   msg "Building nfqws..."
   local rc=0
@@ -1595,7 +1641,7 @@ zap_enable() {
   local _zt _zu; read -r _zt _zu < <(zap_profile)
   printf 'Carrier = %s%s / %s:%s%s — desync covers TCP (%s) + UDP/any (%s)\n' "$W" "$transport" "${host:-any peer}" "$port" "$N" "$_zt" "$_zu"
 
-  command -v conntrack >/dev/null 2>&1 || apt-get install -y conntrack >/dev/null 2>&1 || \
+  command -v conntrack >/dev/null 2>&1 || apt_install /tmp/zapret-apt.log conntrack || \
     warn "conntrack not installed — zapret will arm but never fire (see the 'rearm' step)."
 
   # Remove any previous rule (e.g. from an earlier port/proto) before regenerating.
@@ -1642,7 +1688,12 @@ EOF
   systemctl daemon-reload
   systemctl enable aestun-zapret >/dev/null 2>&1
   # restart (not just start) so ExecStopPost/ExecStartPre re-run and pick up the current port
-  systemctl restart aestun-zapret >/dev/null 2>&1 && msg "zapret enabled (${transport}/${port} desync via nfqws)."
+  if ! systemctl restart aestun-zapret >/dev/null 2>&1; then
+    err "aestun-zapret did not start:"
+    journalctl -u aestun-zapret -n 8 --no-pager 2>/dev/null
+    $_p; return 1
+  fi
+  msg "zapret enabled (${transport}/${port} desync via nfqws)."
   # The locations' rule units are bound to this shared nfqws, so every stop of it takes their rules
   # away with it and nothing brings them back. Re-arm each location that is marked as armed
   # (a location's own config is read by 'zap-rule', so this stock tunnel's port is not used for it).

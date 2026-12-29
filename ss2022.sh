@@ -20,6 +20,7 @@ XRAY_BIN="${XRAY_BIN:-/usr/local/bin/xray}"
 DROPIN_DIR="${XRAY_DROPIN_DIR:-/etc/systemd/system/xray.service.d}"
 DROPIN="${DROPIN_DIR}/30-aestun-ss2022.conf"
 INSTALL_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
+LOG_DIR="${XRAY_LOG_DIR:-/var/log/xray}"
 TAG="aestun-ss2022"
 METHOD="2022-blake3-aes-128-gcm"
 
@@ -89,6 +90,36 @@ with os.fdopen(fd, "w") as f:
 PY
 }
 
+# Xray's installer runs the service as its own user ("xray"; older ones "nobody"), but
+# "xray run -test" is run here as root and creates any log file the config names, root-owned
+# and mode 0600, which the service then cannot open ("error.log: permission denied"). Hand the
+# log directory back to the service user and make sure it can read the config.
+fix_xray_perms() {
+    local u g
+    u="$(systemctl show -p User --value xray 2>/dev/null)"
+    [[ -n "$u" && "$u" != root ]] || return 0
+    g="$(id -gn "$u" 2>/dev/null)" || return 0
+    [[ ! -d "$LOG_DIR" ]] || chown -hR "$u:$g" "$LOG_DIR" 2>/dev/null
+    if [[ -f "$CONF" ]] && command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid="$u" --regid="$g" --clear-groups test -r "$CONF" 2>/dev/null || chmod 644 "$CONF"
+    fi
+}
+
+# The installer and the release it fetches both come from GitHub, which does not answer
+# reliably from everywhere: try a few times before giving up.
+run_xray_installer() {
+    local script try
+    script="$(curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 "$INSTALL_URL")" || script=""
+    for try in 1 2 3; do
+        [[ -n "$script" ]] && bash -c "$script" @ install && return 0
+        (( try < 3 )) || break
+        warn "Xray install attempt ${try}/3 failed; retrying..."
+        sleep $((try * 5))
+        script="$(curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 "$INSTALL_URL")" || script=""
+    done
+    return 1
+}
+
 # apply_config add|remove — edit into a temp file, validate, back up, then swap in.
 apply_config() {
     local tmp="${CONF_DIR}/.config.new.json"
@@ -96,11 +127,12 @@ apply_config() {
     edit_config "$1" "$CONF" "$tmp" || { rm -f "$tmp"; err "Could not edit ${CONF} (left unchanged)."; return 1; }
     if ! "$XRAY_BIN" run -test -config "$tmp" >/dev/null 2>&1; then
         "$XRAY_BIN" run -test -config "$tmp" 2>&1 | tail -5
-        rm -f "$tmp"; err "Xray rejects the new config — ${CONF} left unchanged."; return 1
+        rm -f "$tmp"; fix_xray_perms; err "Xray rejects the new config — ${CONF} left unchanged."; return 1
     fi
     [[ -f "$CONF" ]] && cp -a "$CONF" "${CONF}.bak.$(date +%Y%m%d-%H%M%S)"
-    # Xray runs as "nobody": the file has to stay readable by it.
-    mv -f "$tmp" "$CONF" && chmod 644 "$CONF"
+    # Xray runs as an unprivileged user: the file has to stay readable by it.
+    mv -f "$tmp" "$CONF" && chmod 644 "$CONF" || return 1
+    fix_xray_perms
 }
 
 write_dropin() {
@@ -154,7 +186,7 @@ main() {
             command -v python3 >/dev/null || { err "python3 is required."; return 1; }
             if [[ ! -x "$XRAY_BIN" ]]; then
                 msg "Installing Xray core (official script)..."
-                bash -c "$(curl -fsSL "$INSTALL_URL")" @ install || { err "Xray install failed."; return 1; }
+                run_xray_installer || { err "Xray install failed (could not download from GitHub?). Run this again."; return 1; }
             fi
             apply_config add || return 1
             write_dropin
