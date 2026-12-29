@@ -749,3 +749,23 @@ func lossPct(d *dpiLogger) float64 {
 	}
 	return 0
 }
+
+// A route change delivers a long run of packets with the new hop count; that is one finding,
+// not one per packet.
+func TestTTLAnomalyIsLoggedOncePerInterval(t *testing.T) {
+	d := testLogger(t)
+	for i := 0; i < 8; i++ {
+		d.observePeerPacket(uint64(i+1), 52)
+	}
+	before := d.cEvents.Load()
+	for i := 0; i < 500; i++ {
+		d.observePeerPacket(uint64(100+i), 50)
+		d.observePeerPacket(uint64(1000+i), 52) // load-balanced: the baseline never moves
+	}
+	if n := d.cTTLAnom.Load(); n != 500 {
+		t.Fatalf("every odd packet must still be counted, got %d", n)
+	}
+	if n := d.cEvents.Load() - before; n != 1 {
+		t.Fatalf("expected one anomaly record, got %d", n)
+	}
+}

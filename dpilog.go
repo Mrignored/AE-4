@@ -234,6 +234,9 @@ type dpiLogger struct {
 	// ttlAltRun counts them; ttlAlt is the value they carry. See checkPeerTTL.
 	ttlAlt    atomic.Uint32
 	ttlAltRun atomic.Uint64
+	// anomaly.ttl is written at most once per ttlLogEvery; ttlMuted counts what that skipped.
+	ttlLastLog atomic.Int64
+	ttlMuted   atomic.Uint64
 
 	// RTT, in microseconds
 	rttLast atomic.Uint64
@@ -370,16 +373,28 @@ func (d *dpiLogger) checkPeerTTL(ttl uint8) {
 		}
 		return
 	}
+	// One record per interval, not one per packet: a route change or two load-balanced paths
+	// otherwise put thousands of identical lines in the journal within a second.
+	now := time.Now().UnixNano()
+	last := d.ttlLastLog.Load()
+	if (last != 0 && now-last < int64(ttlLogEvery)) || !d.ttlLastLog.CompareAndSwap(last, now) {
+		d.ttlMuted.Add(1)
+		return
+	}
 	d.emit(dpiEvent{
 		Event:    evTTLAnomaly,
-		Severity: sevHigh,
+		Severity: sevWarn,
 		Detail: map[string]any{
 			"expected_ttl": known,
 			"observed_ttl": ttl,
+			"not_logged":   d.ttlMuted.Swap(0),
 		},
-		Message: "packet from the peer address arrived with an unexpected hop count — consistent with an on-path injector",
+		Message: "authenticated packet from the peer arrived with a different hop count — the route between the servers changed or is load-balanced",
 	})
 }
+
+// ttlLogEvery is the minimum spacing of anomaly.ttl records.
+const ttlLogEvery = time.Minute
 
 // ttlRelearnAfter is how many consecutive authenticated packets must carry the same new hop
 // count before checkPeerTTL accepts it as the peer's path. At a few thousand packets per

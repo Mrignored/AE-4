@@ -1000,7 +1000,7 @@ record. The interesting cases are the ones that are not scans:
 | `probe.quic_initial` | a stranger sent a QUIC handshake — someone is checking whether this port really speaks QUIC |
 | `probe.replay` | a third party replayed our own captured packets back at us — the classic way a censor confirms what a suspicious flow is |
 | `inject.spoofed_peer` | unauthenticated datagrams wearing the peer's source address — on-path injection |
-| `anomaly.ttl` | a packet from the peer's address with the wrong hop count — an injector nearly always sits fewer hops away, and the TTL it has to guess is what it most often gets wrong |
+| `anomaly.ttl` | an authenticated packet from the peer with a different hop count — usually a route change or load balancing between the two servers; logged at most once a minute |
 | `scan.unauth` | ordinary background noise |
 
 **"Is the path mistreating our packets?"** The inner sequence numbers measure loss and
