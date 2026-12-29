@@ -1,0 +1,66 @@
+{
+  "_comment": [
+    "Reference config for the ICMP carrier — AE-2 multi-user profile (50-200 users).",
+    "Copy to BOTH servers, change only role, peer, local_ip and peer_ip.",
+    "obfs must stay \"none\". Needs CAP_NET_RAW; ICMP echo inbound must be allowed.",
+    "",
+    "AE-2 longevity profile:",
+    "  rate_mbps=25 ±25%  — rate shaping with controlled jitter",
+    "  mtu=1200 / pad_max=96 / keepalive=40",
+    "  socket buffers=4 MiB; id_pool=8 / 90s; mimic_ping=true",
+    "",
+    "Wire settings (key/cipher/obfs/mimic/id_pool/id_rotate) MUST be identical on both ends."
+  ],
+  "role": "a",
+  "key": "PASTE_SAME_BASE64_KEY_ON_BOTH_SERVERS",
+  "cipher": "aes-gcm",
+  "listen": "0.0.0.0:51820",
+  "peer": "PUBLIC_IPV4_OF_THE_OTHER_SERVER",
+  "transport": "icmp",
+  "obfs": "none",
+  "tun_name": "tun0",
+  "local_ip": "10.8.0.1/24",
+  "peer_ip": "10.8.0.2",
+  "mtu": 1200,
+  "txqueuelen": 2000,
+  "rcvbuf": 4194304,
+  "sndbuf": 4194304,
+  "rate_mbps": 25,
+  "rate_jitter_pct": 25,
+  "pad_max": 96,
+  "rekey_interval": 3600,
+  "keepalive": 40,
+  "manage_ip": true,
+  "stats_path": "/run/aestun/stats.json",
+  "session": { "enabled": true, "rekey_sec": 600, "post_quantum": true },
+  "dpi_log": {
+    "enabled": true,
+    "path": "/var/log/aestun/dpi.jsonl",
+    "probe": true
+  },
+  "desync": {
+    "enabled": false
+  },
+  "junk": {
+    "enabled": false
+  },
+  "hop": {
+    "enabled": false
+  },
+  "split": {
+    "enabled": false
+  },
+  "tcp_rotate": {
+    "enabled": false
+  },
+  "icmp": {
+    "readers": 0,
+    "batch": 32,
+    "kernel_filter": true,
+    "suppress_replies": true,
+    "id": 0,
+    "id_pool": 8,
+    "id_rotate_sec": 90,
+    "mimic_ping": true
+  }
+}

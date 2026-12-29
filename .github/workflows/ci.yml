@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: format
+        run: test -z "$(gofmt -l *.go)"
+      - name: vet and unit tests
+        run: |
+          go vet ./...
+          go test -race -count=1 .
+      - name: shell syntax
+        run: for f in *.sh test/*.sh; do bash -n "$f"; done
+      - name: static builds
+        run: |
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOARCH=$arch go build -trimpath -ldflags "-s -w" -o aestun-linux-$arch .
+          done
+      - name: end to end (two network namespaces)
+        run: sudo test/netns.sh ./aestun-linux-amd64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aestun-binaries
+          path: aestun-linux-*
