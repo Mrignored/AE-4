@@ -1148,7 +1148,7 @@ x) Anti-DPI hardening             <- desync / junk / port-hop / split / spoof / 
 i) ICMP carrier settings          <- readers / batching / id rotation / ping mimicry (§6.3)
 t) Auto-test methods              <- sweep every method/protocol, apply the best
 w) WebSocket/CDN + reverse        <- ride a CDN, or let the outside server dial; ws-check (§7)
-m) Multi-protocol tunnel             <- four carriers at once: failover + multipath (§18)
+m) Multi-protocol tunnel             <- five carriers at once: failover + multipath (§18)
 p) Locations (multi-peer)         <- one foreign server to many Iran servers, or the reverse (§17)
 z) zapret module                  <- optional external DPI desync layer (6 = strategy)
 u) Uninstall
@@ -1402,16 +1402,16 @@ stock tunnel. The far ends are never touched by either.
 
 ## 18. AE-2 multi-protocol failover and multipath
 
-A single `aestun` picks one carrier at startup and keeps it. `aestun-mp.sh` runs four
+A single `aestun` picks one carrier at startup and keeps it. `aestun-mp.sh` runs five
 instances — each on its own TUN device, port and `/30` — and bonds them at the routing layer:
 
 ```
 application  ──▶  10.10.0.x            ← stable overlay address, never changes
                       │
-        ┌─────────────┼─────────────┬─────────────┐
-    udp/quic2     udp/dtls      tcp/tls        icmp        ← four independent carriers
-      tun0         mpdtls        mptls        mpicmp
-        └─────────────┴─────────────┴─────────────┘
+        ┌─────────────┬─────────────┼─────────────┬─────────────┐
+    udp/quic2     udp/dtls         ws          tcp/tls        icmp     ← five independent carriers
+      tun0         mpdtls         mpws          mptls        mpicmp
+        └─────────────┴─────────────┼─────────────┴─────────────┘
                       │
                   peer server
 ```
@@ -1435,9 +1435,17 @@ single connection. `setup` sets `net.ipv4.fib_multipath_hash_policy=1`, without 
 hashes on addresses alone and — since every overlay flow shares one address pair — *every* flow
 lands on the same carrier.
 
+The ports are udp 19387 and 1378, tcp 2083 (`ws`, self-signed, direct) and 1377, plus ICMP;
+open them in the provider firewall on both servers. After updating the script, run `setup` again
+on both servers so the `ws` carrier gets its config.
+
+**Lossy carriers.** A throttled carrier usually keeps answering while dropping a large share. One
+whose smoothed probe loss reaches 30% (`AESTUN_MP_LOSSY`) is benched for 300 s
+(`AESTUN_MP_BENCH`) and used only if nothing cleaner is up. The long bench prevents flapping.
+
 ### 18.2 Health checking
 
-The supervisor probes all four carriers concurrently every 2 s, using two independent signals,
+The supervisor probes all five carriers concurrently every 2 s, using two independent signals,
 because either alone lies:
 
 * a ping across the carrier's own `/30` — the end-to-end truth, but it cannot say *why* a dead

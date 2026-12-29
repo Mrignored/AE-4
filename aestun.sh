@@ -717,11 +717,11 @@ interactive_setup() {
   printf '        lost ~42%% of everything offered, in ~94 ms blackouts every ~345 ms, at any\n'
   printf '        rate — and ICMP echo crossed the same path at the same moment at 30 Mbit/s\n'
   printf '        with 0.4%% loss. Needs CAP_NET_RAW and takes no obfs and no port hopping.\n'
-  printf '  %sws%s  : WebSocket over TLS through a CDN, for paths where nothing addressed to the\n' "$C" "$N"
-  printf '        peer gets through. Install with udp here, then switch from menu w (§7).\n'
-  CFG_TRANSPORT="$(ask "Transport (udp/tcp/icmp)" "udp")"
+  printf '  %sws%s  : WebSocket over TLS (looks like HTTPS), direct or through a CDN. A stream like\n' "$C" "$N"
+  printf '        tcp. Needs NO certificate from you: the listening end makes a self-signed one.\n'
+  CFG_TRANSPORT="$(ask "Transport (udp/tcp/icmp/ws)" "udp")"
   case "$CFG_TRANSPORT" in
-    udp|tcp|icmp) ;;
+    udp|tcp|icmp|ws) ;;
     *) warn "Unknown transport '$CFG_TRANSPORT' — using udp."; CFG_TRANSPORT="udp" ;;
   esac
 
@@ -735,6 +735,11 @@ interactive_setup() {
     # anomalous thing about an otherwise ordinary packet. The binary refuses the combination.
     CFG_OBFS="none"
     printf '\n%sWire obfuscation%s: not applicable to the ICMP carrier — the cover *is* the ping.\n' "$BOLD" "$N"
+  elif [[ "$CFG_TRANSPORT" == "ws" ]]; then
+    CFG_OBFS="none"   # the WebSocket/TLS framing is the disguise
+    printf '\n%sServer name (SNI)%s shown in the TLS handshake — the SAME on both servers.\n' "$BOLD" "$N"
+    CFG_SNI="$(ask "Server name to present in the handshake" "www.cloudflare.com")"
+    [[ "$CFG_SNI" =~ ^[A-Za-z0-9.-]+$ ]] || { warn "Invalid server name, using www.cloudflare.com."; CFG_SNI="www.cloudflare.com"; }
   else
   printf '\n%sWire obfuscation%s — must match on BOTH servers.\n' "$BOLD" "$N"
   printf '  %snone%s : raw high-entropy datagrams (compatible with older builds)\n' "$C" "$N"
@@ -761,8 +766,22 @@ interactive_setup() {
 
   # --- network endpoints ---
   printf '\n'
-  local phost
-  if [[ "$CFG_TRANSPORT" == "icmp" ]]; then
+  local phost wsdomain=""
+  if [[ "$CFG_TRANSPORT" == "ws" ]]; then
+    printf '  %sOne TCP port: the foreign server (b) listens on it and the Iran server (a) dials it.\n' "$D"
+    printf '  Enter the same number on both. Behind Cloudflare use 443 2053 2083 2087 2096 or 8443.%s\n' "$N"
+    CFG_LISTEN_PORT="$(ask "WebSocket TCP port" "8443")"
+    is_port "$CFG_LISTEN_PORT" || { CFG_LISTEN_PORT=8443; warn "Invalid port, using 8443."; }
+    phost="$(ask_req "Public IP/host of the OTHER server")" || return 1
+    CFG_PEER="${phost}:${CFG_LISTEN_PORT}"
+    if [[ "$CFG_ROLE" == a ]]; then
+      wsdomain="$(ask "Domain proxied by a CDN to the other server (- = connect directly)" "-")"
+      [[ "$wsdomain" == - ]] && wsdomain=""
+      if [[ -n "$wsdomain" && ! "$wsdomain" =~ ^[A-Za-z0-9.-]+$ ]]; then
+        warn "Not a domain name; connecting directly."; wsdomain=""
+      fi
+    fi
+  elif [[ "$CFG_TRANSPORT" == "icmp" ]]; then
     # ICMP has no ports. listen is still written (the config schema is shared) but nothing
     # binds it, and the peer is an address on its own.
     CFG_LISTEN_PORT=51820
@@ -853,7 +872,7 @@ interactive_setup() {
   CFG_ICMP_POOL=8; CFG_ICMP_ROT=90; CFG_ICMP_MIMIC=true; CFG_ICMP_READERS=0; CFG_ICMP_BATCH=32
   if [[ "$CFG_TRANSPORT" == "icmp" ]]; then
     icmp_setup_questions
-  else
+  elif [[ "$CFG_TRANSPORT" != "ws" ]]; then
   printf '\n%sAnti-DPI hardening%s — optional, all off by default (README §15).\n' "$BOLD" "$N"
   if ask_yn "Native desync (in-process fake QUIC injector, replaces the zapret module)" "N"; then
     CFG_DESYNC=true
@@ -870,6 +889,18 @@ interactive_setup() {
   fi
 
   write_config
+  if [[ "$CFG_TRANSPORT" == ws ]]; then
+    if [[ "$CFG_ROLE" != a ]]; then
+      write_ws_block "" "" 0 "$CFG_SNI"       # listener: the self-signed certificate carries this name
+    elif [[ -n "$wsdomain" ]]; then
+      write_ws_block "wss://${wsdomain}:${CFG_LISTEN_PORT}" "" 0 ""
+    else
+      # Direct to the other server: it presents its self-signed certificate. The tunnel itself
+      # authenticates and encrypts end to end underneath TLS.
+      local wshost="${CFG_PEER%:*}"; [[ "$wshost" == *:* && "$wshost" != \[* ]] && wshost="[$wshost]"
+      write_ws_block "wss://${wshost}:${CFG_LISTEN_PORT}" "" 1 "$CFG_SNI"
+    fi || { err "Could not write the ws settings."; return 1; }
+  fi
   [[ -z "$PEER" ]] && write_service   # a location runs from the aestun@ template
   systemctl daemon-reload
   # enable --now leaves an already-running service on its OLD config; a reconfigure must restart.
@@ -877,6 +908,8 @@ interactive_setup() {
   systemctl restart "$UNIT" >/dev/null 2>&1 && msg "Service enabled and (re)started with the new config."
   if [[ "$CFG_TRANSPORT" == "icmp" ]]; then
     open_firewall_icmp
+  elif [[ "$CFG_TRANSPORT" == "ws" ]]; then
+    open_firewall "$CFG_LISTEN_PORT" tcp
   else
     open_firewall "$CFG_LISTEN_PORT" "$CFG_TRANSPORT"
     if [[ "$CFG_HOP" == true ]]; then
@@ -913,10 +946,11 @@ PY
       systemctl restart "$UNIT" >/dev/null 2>&1 && msg "native ICMP desync enabled."
     fi
   else
-    printf '%sDPI desync (zapret/nfqws) on the carrier port%s — recommended, on by default.\n' "$BOLD" "$N"
-    printf '  Builds nfqws from source and desyncs the first few packets of the carrier flow,\n'
-    printf '  which is the window a stateful DPI classifies it in. Needs git + a compiler.\n'
-    if ask_yn "Install and enable zapret on ${CFG_TRANSPORT}/${CFG_LISTEN_PORT}" "Y"; then
+    printf '%sDPI desync (zapret/nfqws) on the carrier port%s — optional, off by default.\n' "$BOLD" "$N"
+    printf '  Builds nfqws from source and desyncs the first few packets of the carrier flow.\n'
+    printf '  On some paths it helps, on others the fakes themselves get the flow dropped: try\n'
+    printf '  the tunnel without it first, and add it from menu z if the carrier does not pass.\n'
+    if ask_yn "Install and enable zapret on ${CFG_TRANSPORT}/${CFG_LISTEN_PORT}" "N"; then
       if zap_install quiet; then
         zap_enable quiet || warn "zapret built but could not be armed; enable it later from menu 'z'."
       else
@@ -2958,7 +2992,7 @@ multipath_menu() {
     if ! mp_have; then
       err "aestun-mp.sh not found (expected $MP or next to this script)."; pause; return
     fi
-    printf '%s\n' "${D}  Runs udp/quic2, udp/dtls, tcp/tls and icmp as four independent carriers at"
+    printf '%s\n' "${D}  Runs udp/quic2, udp/dtls, ws, tcp/tls and icmp as five independent carriers at"
     printf '%s\n' "  once. Applications address one stable overlay IP; the supervisor decides"
     printf '%s\n' "  which protocol carries each packet and reroutes within seconds when one is"
     printf '%s\n' "  blocked. Run 'setup' on BOTH servers before 'start'.${N}"
@@ -3018,7 +3052,7 @@ main_menu() {
   ${C}i${N}) ICMP carrier settings      <- readers / batching / id rotation / ping mimicry
   ${C}t${N}) Auto-test methods          <- sweep every method/protocol, apply the best (§16)
   ${C}w${N}) WebSocket/CDN + reverse    <- ride a CDN, or let the outside server dial (§7)
-  ${C}m${N}) Multi-protocol tunnel      <- run 4 carriers at once: failover + multipath (§18)
+  ${C}m${N}) Multi-protocol tunnel      <- run 5 carriers at once: failover + multipath (§18)
   ${C}p${N}) Locations (multi-peer)     <- one foreign server to many Iran servers, or the reverse
   ${C}z${N}) zapret module (DPI bypass)
   ${C}u${N}) Uninstall tunnel
@@ -3610,6 +3644,12 @@ quick_install() {
   ensure_deps
   ensure_binary || return 1
 
+  # A token or --transport has already decided; otherwise ask, with the usual default.
+  if (( interactive )) && [[ -z "$QI_TRANSPORT$QI_TOKEN$QI_URL" ]]; then
+    printf '  %sCarrier: udp (default, fastest); ws (looks like HTTPS, for when UDP is filtered;\n' "$D"
+    printf '  needs no certificate from you); tcp; icmp. The SAME on both servers.%s\n' "$N"
+    QI_TRANSPORT="$(ask "Transport (udp/tcp/icmp/ws)" "udp")" || return 1
+  fi
   CFG_TRANSPORT="${QI_TRANSPORT:-udp}"
   case "$CFG_TRANSPORT" in udp|tcp|icmp|ws) ;; *) err "Unknown transport '${CFG_TRANSPORT}' (udp|tcp|icmp|ws)."; return 1 ;; esac
   if [[ "$CFG_TRANSPORT" != ws && -n "${QI_URL}${QI_CONNECT}" ]]; then
@@ -3776,7 +3816,7 @@ do_status() {
 
 # setup_choice — menu 1: quick by default, the full wizard on request.
 setup_choice() {
-  printf '\n  %s1%s) Quick setup (recommended: two answers, or paste a join token)\n' "$C" "$N"
+  printf '\n  %s1%s) Quick setup (recommended: a few answers, or paste a join token)\n' "$C" "$N"
   printf '  %s2%s) Advanced wizard (every option)\n' "$C" "$N"
   local c; c="$(ask "Choose" "1")" || return 1
   if [[ "$c" == 2 ]]; then interactive_setup

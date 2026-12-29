@@ -13,11 +13,11 @@
 #
 #      application  ->  10.10.0.x  (stable overlay address, never changes)
 #                          |
-#                   +------+------+------+------+
-#                   |      |      |      |      |
-#                udp/quic2 udp/dtls tcp/tls  icmp     <- four independent carriers
-#                   |      |      |      |      |
-#                   +------+------+------+------+
+#                   +------+------+------+------+------+
+#                   |      |      |      |      |      |
+#                udp/quic2 udp/dtls  ws   tcp/tls  icmp   <- five independent carriers
+#                   |      |      |      |      |      |
+#                   +------+------+------+------+------+
 #                          |
 #                       peer server
 #
@@ -63,6 +63,12 @@ OVERLAY_B="10.10.0.2"
 # that is flapping does not drag flows back onto it every few seconds.
 FAIL_THRESHOLD=2
 RISE_THRESHOLD=3
+# Throttling rarely kills a carrier outright: it answers, and loses a large share. A carrier
+# whose smoothed probe loss reaches LOSSY_PCT is benched for BENCH_SEC (traffic uses a clean
+# one, if there is one). The long bench is what stops it flapping: a volume-based throttle
+# lets an idle carrier look perfect again within seconds.
+LOSSY_PCT="${AESTUN_MP_LOSSY:-30}"
+BENCH_SEC="${AESTUN_MP_BENCH:-300}"
 # Timings are chosen for how long a carrier stays black before traffic moves off it:
 # worst case is FAIL_THRESHOLD x (probe pass + interval). Probes run CONCURRENTLY
 # (see main_sender), so a pass costs one timeout rather than the sum of them — with
@@ -83,9 +89,9 @@ log()  { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
 # -----------------------------------------------------------------------------
 #  THE PROTOCOL TABLE  —  name|transport|obfs|port|tun|a_ip|b_ip|prefixlen
 # -----------------------------------------------------------------------------
-#  Four carriers, in failover priority order. Any three satisfy the "at least 3
-#  protocols" requirement; all four are independent at the wire level, which is
-#  the point — a DPI box that learns to drop one has not learned the others.
+#  Five carriers, in failover priority order: they are independent at the wire level,
+#  which is the point — a DPI box that learns to drop one has not learned the others.
+#  "ws" (WebSocket over TLS, self-signed) is the first stop when UDP is filtered.
 #
 #  "quic" deliberately keeps the port, device and subnet the single-path install
 #  already uses (1376 / tun0 / 10.8.0.0/24), so anything already pointed at
@@ -105,6 +111,7 @@ log()  { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
 PROTO_TABLE=(
   "quic|udp|quic2|19387|tun0|10.8.0.1|10.8.0.2|24"
   "dtls|udp|dtls|1378|mpdtls|10.9.1.5|10.9.1.6|30"
+  "ws|ws|none|2083|mpws|10.9.1.17|10.9.1.18|30"
   "tls|tcp|quic|1377|mptls|10.9.1.9|10.9.1.10|30"
   "icmp|icmp|none|0|mpicmp|10.9.1.13|10.9.1.14|30"
 )
@@ -224,6 +231,15 @@ if transport=="icmp":
     c["listen"]="0.0.0.0:0"; c["peer"]=peer_pub
 else:
     c["listen"]="0.0.0.0:%s"%port; c["peer"]="%s:%s"%(peer_pub,port)
+# WebSocket: side a dials side b directly over TLS; b makes a self-signed certificate. Any
+# ws settings of the single-path config (a CDN domain, for one) do not belong to this carrier.
+if transport=="ws":
+    sni=c.get("sni") or "www.cloudflare.com"
+    if c.get("role")=="a":
+        h=peer_pub if ":" not in peer_pub or peer_pub.startswith("[") else "[%s]"%peer_pub
+        c["ws"]={"url":"wss://%s:%s"%(h,port),"insecure":True,"sni":sni}
+    else:
+        c["ws"]={"sni":sni}
 
 # Every carrier gets the SAME MTU. Under ECMP the kernel has no idea the carriers
 # differ, so an MTU that varies per path silently blackholes whichever flows hash
@@ -381,6 +397,16 @@ cmd_setup() {
       "$(p_local_ip "$n")" "$(p_peer_ip "$n")"
   done
   install_units
+  if command -v ufw >/dev/null 2>&1 && [[ "$(ufw status 2>/dev/null)" == *"Status: active"* ]]; then
+    for n in "${PROTOCOLS[@]}"; do
+      case "$(p_transport "$n")" in
+        udp)    ufw allow "$(p_port "$n")/udp" >/dev/null 2>&1 ;;
+        tcp|ws) ufw allow "$(p_port "$n")/tcp" >/dev/null 2>&1 ;;
+      esac
+    done
+    msg "UFW rules added for the carrier ports."
+  fi
+  msg "Open these in the provider's firewall too, on both servers: udp 19387 1378, tcp 2083 1377, ICMP."
   # L4 hashing: without it the kernel hashes on src/dst address only, and since every
   # overlay flow shares one address pair EVERY flow lands on the same carrier — ECMP
   # that silently degrades to a single path.
@@ -411,13 +437,17 @@ cmd_start() {
   fi
   overlay_up
   local n
-  for n in "${PROTOCOLS[@]}"; do systemctl enable --now "$(p_unit "$n")" >/dev/null 2>&1; done
+  local -a have=()
+  for n in "${PROTOCOLS[@]}"; do
+    if [[ -f "$(p_conf "$n")" ]]; then have+=("$n"); else warn "no config for '$n' — run '$0 setup' again on both servers to add it."; fi
+  done
+  for n in "${have[@]}"; do systemctl enable --now "$(p_unit "$n")" >/dev/null 2>&1; done
   systemctl enable --now aestun-mp-sink.service >/dev/null 2>&1
   sleep 4
   local bad=""
-  for n in "${PROTOCOLS[@]}"; do systemctl is-active --quiet "$(p_unit "$n")" || bad+=" $n"; done
+  for n in "${have[@]}"; do systemctl is-active --quiet "$(p_unit "$n")" || bad+=" $n"; done
   if [[ -n "$bad" ]]; then warn "not running:$bad  (see: journalctl -u aestun-path@NAME)"
-  else msg "Carriers started: ${PROTOCOLS[*]}"; fi
+  else msg "Carriers started: ${have[*]}"; fi
   systemctl enable --now aestun-mp.service >/dev/null 2>&1
   msg "Supervisor started (mode: $(get_mode)). Overlay: $(overlay_local) -> $(overlay_peer)"
 }
@@ -665,7 +695,8 @@ set_mode() { mkdir -p "$(dirname "$MODEFILE")"; printf '%s' "$1" >"$MODEFILE"; }
 main_sender() {
   local mode="${1:-$(get_mode)}" quiet="${2:-0}"
   mkdir -p "$STATEDIR"
-  local name healthy=() report=() chosen=""
+  local name healthy=() clean=() report=() chosen="" now_s
+  printf -v now_s '%(%s)T' -1
 
   # Probe every carrier CONCURRENTLY. Serialised, a blackholed carrier's ping timeout
   # is added to the latency of every carrier behind it in the list, so the pass — and
@@ -704,18 +735,41 @@ main_sender() {
       fi
     fi
     printf '%s' "$st" >"$sf"; printf '%s' "$cnt" >"$cf"
+    # Smoothed loss, in tenths of a percent; only a carrier that answers has a meaningful one
+    # (a dead one is handled above, and must not come back already marked as lossy).
+    local lf="$STATEDIR/loss.$name" avg=0 until_s=0 li="${PROBE_LOSS%%.*}"
+    [[ -r "$lf" ]] && read -r avg until_s <"$lf"
+    [[ "$avg" =~ ^[0-9]+$ ]] || avg=0; [[ "$until_s" =~ ^[0-9]+$ ]] || until_s=0
+    [[ "$li" =~ ^[0-9]+$ ]] || li=100
+    if (( ok )) && [[ "$st" == up ]]; then
+      avg=$(( (avg * 3 + li * 10) / 4 ))
+      if (( avg >= LOSSY_PCT * 10 )); then
+        (( until_s > now_s )) || { [[ "$quiet" == 0 ]] && log "carrier $name is LOSSY (about $(( avg / 10 ))% loss) - benched for ${BENCH_SEC}s"; }
+        until_s=$(( now_s + BENCH_SEC ))
+      fi
+    elif [[ "$st" == down ]]; then
+      avg=0
+    fi
+    printf '%s %s' "$avg" "$until_s" >"$lf"
+    (( until_s > now_s )) && [[ -z "$PROBE_NOTE" ]] && PROBE_NOTE="benched: lossy"
     report+=("$name|$st|$PROBE_RTT|$PROBE_LOSS|${PROBE_NOTE}")
-    [[ "$st" == up ]] && healthy+=("$name:$PROBE_RTT:$PROBE_LOSS")
+    if [[ "$st" == up ]]; then
+      healthy+=("$name:$PROBE_RTT:$PROBE_LOSS")
+      (( until_s > now_s )) || clean+=("$name:$PROBE_RTT:$PROBE_LOSS")
+    fi
   done
+  # Lossy carriers are used only when nothing better is up.
+  local -a pool=()
+  if (( ${#clean[@]} )); then pool=("${clean[@]}"); elif (( ${#healthy[@]} )); then pool=("${healthy[@]}"); fi
 
   local sel=""
   if [[ "$mode" == multipath ]]; then
-    sel="${healthy[*]}"                      # every healthy carrier at once
+    sel="${pool[*]-}"                        # every healthy carrier at once
   else
     # Strict priority order: the first protocol that answers takes the traffic, and
     # keeps it until it stops answering. Ordered, not scored, so the choice is
     # predictable and does not oscillate between two near-equal carriers.
-    local h; for h in "${healthy[@]}"; do sel="$h"; break; done
+    sel="${pool[0]-}"
     chosen="${sel%%:*}"
   fi
 
