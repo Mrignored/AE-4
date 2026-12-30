@@ -28,6 +28,7 @@ PORT=2522
 LISTEN=10.8.0.2
 # With multipath on, listen on the overlay address: it stays up whichever carrier is in use.
 systemctl is-enabled --quiet aestun-mp 2>/dev/null && LISTEN=10.10.0.2
+[[ ! -f /etc/aestun/config.json && -f /etc/aestun-kernel/env ]] && LISTEN=10.9.0.2
 IRAN_IP=""
 NEW_KEY=0
 
@@ -143,6 +144,12 @@ for f in [base + "/config.json"] + glob.glob(base + "/paths/*.json") + glob.glob
         dials = (c.get("role") == "a") != bool(c.get("reverse"))
         if not dials and listen == port:
             hit.add("tcp")
+try:
+    env = dict(l.strip().split("=", 1) for l in open(base + "-kernel/env") if "=" in l)
+    if str(port) == env.get("PORT" if env.get("ROLE") == "b" else "LPORT"):
+        hit.add("udp")
+except (OSError, ValueError):
+    pass
 print("tcp" if "tcp" in hit else "udp" if "udp" in hit else "")
 PY
 }

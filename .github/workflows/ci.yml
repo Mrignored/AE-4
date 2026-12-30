@@ -28,6 +28,12 @@ jobs:
           done
       - name: end to end (two network namespaces)
         run: sudo test/netns.sh ./aestun-linux-amd64
+      - name: kernel tunnel (builds the module, two network namespaces)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dkms "linux-headers-$(uname -r)" nftables iptables tcpdump ethtool
+          for m in sch_netem dummy; do sudo modprobe $m || true; done
+          sudo test/kernel.sh "$PWD/aestun-linux-amd64"
       - uses: actions/upload-artifact@v4
         with:
           name: aestun-binaries

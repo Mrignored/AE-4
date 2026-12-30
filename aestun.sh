@@ -59,6 +59,7 @@ install_shortcuts() {
     for f in "$LIB_DIR"/*.go "$LIB_DIR"/go.mod "$LIB_DIR"/go.sum "$LIB_DIR"/vendor "$LIB_DIR"/test \
              "$LIB_DIR"/aestun.sh "$LIB_DIR"/aestun-mp.sh "$LIB_DIR"/aestun-watch.sh \
              "$LIB_DIR"/dokodemo.sh "$LIB_DIR"/ss2022.sh "$LIB_DIR"/aestun.service \
+             "$LIB_DIR"/kernel.sh "$LIB_DIR"/third_party \
              "$LIB_DIR"/config.*.json "$LIB_DIR"/*.md "$LIB_DIR"/SHA256SUMS "$LIB_DIR"/aestun-linux-*; do
       [[ -e "$f" ]] || continue
       cp -a "$f" "$new/" || { warn "could not copy the project to ${APP_DIR}"; rm -rf "${new:?}"; return 1; }
@@ -74,6 +75,7 @@ install_shortcuts() {
 # Written by aestun.sh. Bare or with a menu command it is the manager; anything else
 # (-config, keygen, dpi-report, ...) goes to the tunnel binary.
 case "\${1-}" in
+  kernel) shift; exec bash ${APP_DIR}/kernel.sh "\$@" ;;
   ""|menu|install|token|status|uninstall|upgrade|peer|ws|reverse|zapret-strategy|build|help|-h|--help)
     exec bash ${APP_DIR}/aestun.sh "\$@" ;;
 esac
@@ -3086,6 +3088,7 @@ main_menu() {
   ${C}t${N}) Auto-test methods          <- sweep every method/protocol, apply the best (§16)
   ${C}w${N}) WebSocket/CDN + reverse    <- ride a CDN, or let the outside server dial (§7)
   ${C}m${N}) Multi-protocol tunnel      <- run 5 carriers at once: failover + multipath (§18)
+  ${C}k${N}) Kernel tunnel (layered)    <- AmneziaWG inside the kernel: low CPU, disguised (§19)
   ${C}p${N}) Locations (multi-peer)     <- one foreign server to many Iran servers, or the reverse
   ${C}z${N}) zapret module (DPI bypass)
   ${C}u${N}) Uninstall tunnel
@@ -3110,6 +3113,7 @@ EOF
       t|T) autotest ;;
       w|W) ws_menu ;;
       m|M) multipath_menu ;;
+      k|K) bash "${LIB_DIR}/kernel.sh" menu ;;
       p|P) if [[ -n "$PEER" ]]; then warn "already inside location '$PEER'"; sleep 1; else peers_menu; fi ;;
       z|Z) zapret_menu ;;
       u|U) uninstall_all ;;
@@ -3855,8 +3859,10 @@ do_status() {
 setup_choice() {
   printf '\n  %s1%s) Quick setup (recommended: a few answers, or paste a join token)\n' "$C" "$N"
   printf '  %s2%s) Advanced wizard (every option)\n' "$C" "$N"
+  printf '  %s3%s) Kernel tunnel (AmneziaWG, a separate tunnel next to this one)\n' "$C" "$N"
   local c; c="$(ask "Choose" "1")" || return 1
-  if [[ "$c" == 2 ]]; then interactive_setup
+  if [[ "$c" == 3 ]]; then bash "${LIB_DIR}/kernel.sh" setup
+  elif [[ "$c" == 2 ]]; then interactive_setup
   else qi_reset; quick_install; fi
 }
 

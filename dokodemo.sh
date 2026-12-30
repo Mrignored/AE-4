@@ -14,6 +14,7 @@
 set -uo pipefail
 
 DEFAULT_DEST="${DOKO_DEST:-10.8.0.2}"
+[[ -z "${DOKO_DEST:-}" && ! -f /etc/aestun/config.json && -f /etc/aestun-kernel/env ]] && DEFAULT_DEST=10.9.0.2
 # With multipath on, 10.8.0.2 is one carrier only; the overlay address is the one that fails over.
 if [[ -z "${DOKO_DEST:-}" ]] && systemctl is-enabled --quiet aestun-mp 2>/dev/null; then
     DEFAULT_DEST="10.10.0.2"
@@ -407,6 +408,12 @@ for f in [base + "/config.json"] + glob.glob(base + "/paths/*.json") + glob.glob
         dials = (c.get("role") == "a") != bool(c.get("reverse"))
         if not dials and listen == port:
             hit.add("tcp")
+try:
+    env = dict(l.strip().split("=", 1) for l in open(base + "-kernel/env") if "=" in l)
+    if str(port) == env.get("PORT" if env.get("ROLE") == "b" else "LPORT"):
+        hit.add("udp")
+except (OSError, ValueError):
+    pass
 print("tcp" if "tcp" in hit else "udp" if "udp" in hit else "")
 PY
 }

@@ -754,6 +754,23 @@ func main() {
 			}
 			fmt.Println(base64.StdEncoding.EncodeToString(k))
 			return
+		case "quic-initial":
+			// Used by kernel.sh: a real QUIC v1 Initial for the given server name, printed
+			// as the signature packet the kernel tunnel sends before each handshake.
+			sni := "www.google.com"
+			if len(os.Args) > 2 {
+				sni = os.Args[2]
+			}
+			ids := make([]byte, 16)
+			if _, err := rand.Read(ids); err != nil {
+				log.Fatalf("rand: %v", err)
+			}
+			pkt, err := buildInitial(quicV1, ids[:8], ids[:8], ids[8:], buildClientHello(sni), true)
+			if err != nil || pkt == nil {
+				log.Fatalf("quic-initial: %v", err)
+			}
+			fmt.Printf("<b 0x%x>\n", pkt)
+			return
 		case "cipherinfo":
 			// Used by the installer to pick a suite without the operator having to know
 			// what AES-NI is. Prints the recommendation on its own line so a shell can

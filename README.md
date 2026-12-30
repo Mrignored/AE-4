@@ -66,6 +66,7 @@ The first run of `aestun.sh` creates the `aestun` and `dokodemo` commands here t
 16. [File map](#16-file-map)
 17. [Multi-location — one foreign server, many Iran servers](#17-multi-location--one-foreign-server-many-iran-servers)
 18. [AE-2 multi-protocol failover and multipath](#18-ae-2-multi-protocol-failover-and-multipath)
+19. [Kernel tunnel (layered, AmneziaWG)](#19-kernel-tunnel-layered-amneziawg)
 
 ---
 
@@ -1149,6 +1150,7 @@ i) ICMP carrier settings          <- readers / batching / id rotation / ping mim
 t) Auto-test methods              <- sweep every method/protocol, apply the best
 w) WebSocket/CDN + reverse        <- ride a CDN, or let the outside server dial; ws-check (§7)
 m) Multi-protocol tunnel             <- five carriers at once: failover + multipath (§18)
+k) Kernel tunnel (layered)        <- AmneziaWG inside the kernel (§19)
 p) Locations (multi-peer)         <- one foreign server to many Iran servers, or the reverse (§17)
 z) zapret module                  <- optional external DPI desync layer (6 = strategy)
 u) Uninstall
@@ -1293,6 +1295,9 @@ Europe (role `b`) — under real load, not synthesised. The most consequential r
 | `aestun.sh` | installer, management TUI, live monitor, zapret, tuning, build, NFQUEUE helper |
 | `aestun-mp.sh` | AE-2 multi-protocol failover / multipath supervisor |
 | `dokodemo.sh` | AE-2 port-forwarding manager, retained from the baseline branch |
+| `kernel.sh` | the layered in-kernel tunnel: installer, menu and service (§19) |
+| `third_party/` | vendored AmneziaWG sources (GPL-2.0) that `kernel.sh` builds |
+| `test/kernel.sh` | end-to-end test of the kernel tunnel (needs a disposable machine) |
 | `config.server-a.json` / `config.server-b.json` / `config.icmp.json` | example configs |
 
 Static `aestun-linux-amd64` / `aestun-linux-arm64` binaries and their `SHA256SUMS` are included
@@ -1491,3 +1496,71 @@ cross-server push. Menu option `m` in `aestun.sh` is a front end for the same sc
   started; re-run their `add` / `install` if they were set up before.
 
 ---
+
+## 19. Kernel tunnel (layered, AmneziaWG)
+
+A second, independent tunnel for people who want low CPU use and latency: the whole data path is
+in the kernel. It uses its own interface and subnet (`ae-k0`, `10.9.0.0/24`), so it runs next to
+the aestun tunnel and you can compare the two before moving anything.
+
+```
+aestun kernel            # or menu k; on the first server create a token, on the other paste it
+```
+
+### 19.1 The layers
+
+| Layer | What it does |
+|---|---|
+| WireGuard (kernel) | Curve25519 + ChaCha20-Poly1305, rekeyed every 100–140 s, plus a preshared key |
+| AmneziaWG 3.1 disguise | encrypted headers, random padding on every packet, junk packets before a handshake, randomised timers |
+| nftables | plain TOS byte (WireGuard's DSCP mark is a tell-tale); the Iran side changes its source port without losing packets |
+| optional | a real QUIC Initial with a server name of your choice before each handshake |
+
+It answers nothing that does not carry the right keys, so an active prober gets silence.
+
+### 19.2 How it compares
+
+| | aestun (§1–§18) | kernel tunnel |
+|---|---|---|
+| Runs in | userspace | kernel |
+| Shapes | TLS-like, QUIC, WebSocket, ICMP, TCP | UDP only (random-looking, or QUIC first packet) |
+| If UDP is blocked or throttled | switch to `tcp` / `ws` | **does not work** |
+
+The kernel tunnel is cheaper on CPU; it is **not** harder to detect than every aestun mode, and
+no disguise is permanent. Unrecognised random UDP can be throttled as such. Keep the aestun
+tunnel installed as the fallback.
+
+### 19.3 Using it for your port forwards
+
+On the Iran server:
+
+```
+aestun kernel switch     # existing forwards to 10.8.0.2 now go through the kernel tunnel
+aestun kernel back       # and back
+```
+
+No Xray configuration changes. While switched, if the kernel path is silent for 90 s and the
+aestun tunnel is there, forwards return to aestun until the path answers again. Only new
+connections move. On the outside server, services listening on `10.8.0.2` also answer on
+`10.9.0.2`. If you later remove aestun, run `ss2022.sh install --listen 10.9.0.2` and point
+forwards at `10.9.0.2`.
+
+### 19.4 Other commands
+
+| Command | |
+|---|---|
+| `aestun kernel status` / `test` | handshake age, traffic, ping through the tunnel |
+| `aestun kernel disguise quic www.bing.com` / `disguise random` | Iran side |
+| `aestun kernel rotate 15` | minutes between source port changes, `0` = off (Iran side) |
+| `aestun kernel uninstall` | removes it; aestun is not touched |
+
+### 19.5 Requirements and what was tested
+
+Needs a real kernel that can load modules (KVM or bare metal, **not** OpenVZ/LXC), `apt` or `dnf`,
+and the headers for the running kernel; the module is built with DKMS. With Secure Boot on, an
+unsigned module will not load.
+
+Tested with `test/kernel.sh` on an Ubuntu 6.8 kernel in a virtual machine, with 40 ms delay each
+way and drop-by-default firewalls; the module also compiles against Ubuntu 22.04's 5.15 headers.
+Not tested: other distributions, throughput, and any real censored path.
+
