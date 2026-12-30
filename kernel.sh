@@ -347,9 +347,11 @@ ruleset() {
       echo "  chain rot_out { type filter hook output priority raw; policy accept;"
       echo "    ip daddr $PEER_HOST udp dport $PORT udp sport $LPORT udp sport set $cur; }"
     fi
-    # After conntrack has matched the reply, hand it to the real socket.
+    # After conntrack has matched the reply, hand it to the real socket. The UDP checksum is
+    # cleared (0 = none in IPv4): kernel 7.0 rejected the rewritten packets for a bad one, and
+    # WireGuard authenticates every packet itself.
     echo "  chain rot_in { type filter hook prerouting priority mangle; policy accept;"
-    echo "    ip saddr $PEER_HOST udp sport $PORT udp dport { $ports } udp dport set $LPORT; }"
+    echo "    ip saddr $PEER_HOST udp sport $PORT udp dport { $ports } udp dport set $LPORT udp checksum set 0; }"
     if [[ $SWITCH == 1 && ${PATH_DOWN:-0} == 0 ]]; then
       echo "  chain sw_out { type nat hook output priority -100; policy accept;"
       echo "    ip daddr { $OLD_PEERS } meta l4proto { tcp, udp } dnat to $IP_B; }"
