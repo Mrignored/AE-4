@@ -384,8 +384,45 @@ with open(conf, "w") as f:
 # Add / Delete
 # =============================================================================
 
+# tunnel_holds PORT — "udp", "tcp" or nothing: the protocol the tunnel on THIS server binds
+# on PORT (its carrier, hop set or multipath carriers). Xray listens on both, so a clash would
+# leave one of the two unable to start.
+tunnel_holds() {
+    python3 - "${AESTUN_DIR:-/etc/aestun}" "$1" <<'PY' 2>/dev/null
+import glob, json, sys
+base, port = sys.argv[1], int(sys.argv[2])
+hit = set()
+for f in [base + "/config.json"] + glob.glob(base + "/paths/*.json") + glob.glob(base + "/peers/*.json"):
+    try:
+        c = json.load(open(f))
+        listen = int(str(c.get("listen", "")).rsplit(":", 1)[-1] or 0)
+    except (OSError, ValueError, AttributeError):
+        continue
+    tr = c.get("transport") or "udp"
+    if tr == "udp":
+        hop = c.get("hop") or {}
+        if port in ((hop.get("ports") or []) if hop.get("enabled") else [listen]):
+            hit.add("udp")
+    elif tr in ("tcp", "ws"):
+        dials = (c.get("role") == "a") != bool(c.get("reverse"))
+        if not dials and listen == port:
+            hit.add("tcp")
+print("tcp" if "tcp" in hit else "udp" if "udp" in hit else "")
+PY
+}
+
 add_rule() {
-    local lport="$1" dport="$2" daddr="$3"
+    local lport="$1" dport="$2" daddr="$3" net="tcp,udp"
+
+    case "$(tunnel_holds "$lport")" in
+        tcp)
+            err "Port ${lport}/tcp is the tunnel's own carrier on this server: forward another port."
+            return 1 ;;
+        udp)
+            net="tcp"
+            warn "Port ${lport}/udp is used by the tunnel itself, so this rule forwards TCP only."
+            warn "If clients need UDP here, move the tunnel to a port you do not forward." ;;
+    esac
 
     backup_conf
     ensure_conf || return 1
@@ -394,7 +431,7 @@ add_rule() {
     py '
 import json, sys
 
-conf, lport, dport, daddr = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+conf, lport, dport, daddr, net = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
 
 with open(conf) as f:
     c = json.load(f)
@@ -417,7 +454,7 @@ ibs.append({
     "settings": {
         "address": daddr,
         "followRedirect": False,
-        "network": "tcp,udp",
+        "network": net,
         "port": dport,
     },
     "streamSettings": {
@@ -435,7 +472,7 @@ ibs.append({
 with open(conf, "w") as f:
     json.dump(c, f, indent=2)
     f.write("\n")
-' "$CONF" "$lport" "$dport" "$daddr" || {
+' "$CONF" "$lport" "$dport" "$daddr" "$net" || {
         err "Failed to edit ${CONF}"
         return 1
     }

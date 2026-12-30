@@ -756,7 +756,7 @@ property the protocol already had: the peer learns our address from any authenti
 
 Unlike `hop` it keeps one socket at a time, so segmentation offload is preserved and there is
 no throughput cost — `hop` measured −38 % for the same idea because it binds a whole port set
-and sends one datagram per syscall. The retired socket is held open, unread, for 40 s: closing
+and sends one datagram per syscall. The retired socket stays open and keeps being read for 40 s: closing
 it at once would make the kernel answer in-flight datagrams with ICMP port-unreachable, which
 is a loud signal on a link where the point is to emit none.
 
@@ -765,8 +765,8 @@ is a loud signal on a link where the point is to emit none.
 | `enabled` | `true` | set `false` if a stateful middlebox on your path pins the source port |
 | `interval_sec` | `900` | seconds between rotations, jittered ±40 %; floored at 60 |
 
-The cost is whatever was in flight to the old port for about one round trip; the inner TCP
-retransmits it. The new socket sends a keepalive immediately so the peer roams within that RTT.
+A rotation loses nothing: what the peer sends to the old port during the round trip before it
+follows is still received. The new socket sends a keepalive immediately so the peer roams within that RTT.
 It is skipped under `hop`, which already moves the tuple, and does not apply to `tcp` or `icmp`.
 
 If a tuple gets blocked anyway despite rotation, `hop` (§8.3) is the stronger answer — it moves

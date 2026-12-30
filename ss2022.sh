@@ -120,6 +120,33 @@ run_xray_installer() {
     return 1
 }
 
+# tunnel_holds PORT — "udp", "tcp" or nothing: the protocol the tunnel on THIS server binds
+# on PORT (its carrier, hop set or multipath carriers). Xray listens on both, so a clash would
+# leave one of the two unable to start.
+tunnel_holds() {
+    python3 - "${AESTUN_DIR:-/etc/aestun}" "$1" <<'PY' 2>/dev/null
+import glob, json, sys
+base, port = sys.argv[1], int(sys.argv[2])
+hit = set()
+for f in [base + "/config.json"] + glob.glob(base + "/paths/*.json") + glob.glob(base + "/peers/*.json"):
+    try:
+        c = json.load(open(f))
+        listen = int(str(c.get("listen", "")).rsplit(":", 1)[-1] or 0)
+    except (OSError, ValueError, AttributeError):
+        continue
+    tr = c.get("transport") or "udp"
+    if tr == "udp":
+        hop = c.get("hop") or {}
+        if port in ((hop.get("ports") or []) if hop.get("enabled") else [listen]):
+            hit.add("udp")
+    elif tr in ("tcp", "ws"):
+        dials = (c.get("role") == "a") != bool(c.get("reverse"))
+        if not dials and listen == port:
+            hit.add("tcp")
+print("tcp" if "tcp" in hit else "udp" if "udp" in hit else "")
+PY
+}
+
 # apply_config add|remove — edit into a temp file, validate, back up, then swap in.
 apply_config() {
     local tmp="${CONF_DIR}/.config.new.json"
@@ -187,6 +214,10 @@ main() {
             if [[ ! -x "$XRAY_BIN" ]]; then
                 msg "Installing Xray core (official script)..."
                 run_xray_installer || { err "Xray install failed (could not download from GitHub?). Run this again."; return 1; }
+            fi
+            if [[ -n "$(tunnel_holds "$PORT")" ]]; then
+                err "Port ${PORT} is used by the tunnel itself on this server; pick another with --port."
+                return 1
             fi
             apply_config add || return 1
             write_dropin

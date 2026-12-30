@@ -128,6 +128,22 @@ ask_yn() {
   [[ "$a" =~ ^[yY]$ ]]
 }
 
+# port_owner udp|tcp PORT — the program already listening there, unless it is aestun itself.
+port_owner() {
+  local f=-Hlnpu; [[ "$1" == tcp ]] && f=-Hlnpt
+  ss "$f" "sport = :$2" 2>/dev/null | grep -v '"aestun' | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1
+}
+# busy_ports udp|tcp "P1,P2 ..." — warns about each port another program holds; fails if any.
+busy_ports() {
+  local p o rc=0
+  for p in ${2//,/ }; do
+    o="$(port_owner "$1" "$p")"
+    [[ -n "$o" ]] || continue
+    warn "${1^^} port ${p} is already used by '${o}' on this server: the tunnel cannot start on it."
+    rc=1
+  done
+  return $rc
+}
 is_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
@@ -774,6 +790,7 @@ interactive_setup() {
     is_port "$CFG_LISTEN_PORT" || { CFG_LISTEN_PORT=8443; warn "Invalid port, using 8443."; }
     phost="$(ask_req "Public IP/host of the OTHER server")" || return 1
     CFG_PEER="${phost}:${CFG_LISTEN_PORT}"
+    [[ "$CFG_ROLE" == a ]] || busy_ports tcp "$CFG_LISTEN_PORT" || warn "Free that port before the tunnel can listen on it."
     if [[ "$CFG_ROLE" == a ]]; then
       wsdomain="$(ask "Domain proxied by a CDN to the other server (- = connect directly)" "-")"
       [[ "$wsdomain" == - ]] && wsdomain=""
@@ -789,8 +806,14 @@ interactive_setup() {
     CFG_PEER="${phost}"
     printf '  %sThe ICMP carrier is IPv4-only and needs the peer address on BOTH ends.%s\n' "$D" "$N"
   else
-    CFG_LISTEN_PORT="$(ask "${CFG_TRANSPORT^^} listen port on THIS server" "51820")"
-    is_port "$CFG_LISTEN_PORT" || { CFG_LISTEN_PORT=51820; warn "Invalid port, using 51820."; }
+    while true; do
+      CFG_LISTEN_PORT="$(ask "${CFG_TRANSPORT^^} listen port on THIS server" "51820")" || break
+      is_port "$CFG_LISTEN_PORT" || { CFG_LISTEN_PORT=51820; warn "Invalid port, using 51820."; }
+      # A tcp dialler binds nothing, so only what really listens is checked.
+      [[ "$CFG_TRANSPORT" == tcp && "$CFG_ROLE" == a ]] && break
+      busy_ports "$CFG_TRANSPORT" "$CFG_LISTEN_PORT" && break
+      ask_yn "Use it anyway (you will free it first)" "N" && break
+    done
     local pport
     phost="$(ask_req "Public IP/host of the OTHER server")" || return 1
     pport="$(ask "${CFG_TRANSPORT^^} port of the OTHER server" "$CFG_LISTEN_PORT")"
@@ -882,7 +905,12 @@ interactive_setup() {
   ask_yn "Flow-start cover traffic (junk: a burst of cover packets when the flow opens)" "N" && CFG_JUNK=true
   if ask_yn "Keyed port hopping (rotate the UDP port; defeats 5-tuple blocks; needs the ports open on BOTH ends; disables offload)" "N"; then
     CFG_HOP=true
-    local hp; hp="$(ask "  port set — comma separated, IDENTICAL and in the same order on both servers" "443,8443,2053,2083,2087,2096")"
+    local hp
+    while true; do
+      hp="$(ask "  port set — comma separated, IDENTICAL and in the same order on both servers" "443,8443,2053,2083,2087,2096")" || break
+      busy_ports udp "$hp" && break
+      printf '  %sEnter a set without those ports (and use the same set on the other server).%s\n' "$D" "$N"
+    done
     CFG_HOP_PORTS="$(printf '%s' "$hp" | tr -d ' ' | sed 's/,/, /g')"
     printf '  %sRemember to open these ports in the cloud/OS firewall on BOTH servers.%s\n' "$Y" "$N"
   fi
@@ -2138,7 +2166,12 @@ PY
 }
 
 antidpi_set_hop_ports() {
-  local hp; hp="$(ask "Port set (comma separated, IDENTICAL and same order on BOTH servers)" "443,8443,2053,2083,2087,2096")"
+  local hp
+  while true; do
+    hp="$(ask "Port set (comma separated, IDENTICAL and same order on BOTH servers)" "443,8443,2053,2083,2087,2096")" || break
+    busy_ports udp "$hp" && break
+    warn "Enter a set without those ports, identical on both servers."
+  done
   hp="$(printf '%s' "$hp" | tr -d ' ')"
   python3 - "$CONF" "$hp" <<'PY'
 import json,sys
@@ -2358,7 +2391,7 @@ EOF
       4) if [[ "$state" == *split=on* ]]; then antidpi_set split false; else antidpi_set split true; fi ;;
       5) antidpi_set_hop_ports ;;
       6) antidpi_set_obfs; pause ;;
-      0) if confirm "Restart aestun now to apply changes?"; then systemctl restart "$UNIT" && msg "restarted."; fi
+      0) if confirm "Restart aestun now to apply changes?"; then restart_check; fi
          return ;;
       *) warn "invalid option"; sleep 1 ;;
     esac
@@ -3675,6 +3708,10 @@ quick_install() {
   [[ -z "$QI_CONNECT" || "$QI_CONNECT" =~ $connect_re ]] || { err "Invalid --connect '${QI_CONNECT}'."; return 1; }
   CFG_LISTEN_PORT="${QI_PORT:-$defport}"
   is_port "$CFG_LISTEN_PORT" || { err "Invalid port '${CFG_LISTEN_PORT}'."; return 1; }
+  case "$CFG_TRANSPORT" in
+    udp) busy_ports udp "$CFG_LISTEN_PORT" || warn "Free that port, or install again with --port." ;;
+    tcp|ws) [[ "$CFG_ROLE" == a ]] || busy_ports tcp "$CFG_LISTEN_PORT" || warn "Free that port, or install again with --port." ;;
+  esac
 
   if [[ -n "$QI_KEY" ]]; then
     qi_valid_key "$QI_KEY" || { err "That key is not base64 of exactly 32 bytes."; return 1; }

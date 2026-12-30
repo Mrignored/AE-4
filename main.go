@@ -107,6 +107,9 @@ type carrier interface {
 // --- UDP -------------------------------------------------------------------
 
 type udpCarrier struct {
+	// onRotate starts readers for a replacement socket; set before the rotator runs.
+	onRotate func(*net.UDPConn)
+
 	// The socket, behind an atomic so udp_rotate can swap it without a lock on the packet
 	// path: this is loaded once per send and once per receive, and written once per interval.
 	conn atomic.Pointer[net.UDPConn]
@@ -144,6 +147,9 @@ type udpReader struct {
 	pendSeg int
 	pendSrc netip.AddrPort
 	pendTTL uint8
+	// sock, when set, pins this reader to one socket: after a rotation the loop on the
+	// retired socket keeps draining it instead of jumping to the new one.
+	sock *net.UDPConn
 }
 
 func newUDPReader() *udpReader {
@@ -184,12 +190,14 @@ func (u *udpCarrier) recvInto(r *udpReader) ([]byte, netip.AddrPort, uint8, erro
 	// one a middlebox forged with the peer's address on it. And the AddrPort form returns
 	// the source by value, where the *net.UDPAddr forms allocate a fresh address, with a
 	// heap-allocated IP slice inside it, for every datagram received.
-	conn := u.conn.Load()
+	conn := r.sock
+	if conn == nil {
+		conn = u.conn.Load()
+	}
 	n, oobn, _, src, err := conn.ReadMsgUDPAddrPort(r.buf, r.oob)
 	if err != nil {
-		// A rotation deliberately unblocks this read by expiring the old socket's deadline.
-		// That is not a failure: the replacement is already installed, so report nothing and
-		// let the caller come straight back round to it.
+		// A rotation retires the socket and closes it after the grace period. That is not a
+		// failure: the replacement has its own readers, so this one is done.
 		if u.conn.Load() != conn {
 			return nil, netip.AddrPort{}, 0, errRotated
 		}
@@ -1196,15 +1204,13 @@ func (u *udpCarrier) rotateOnce() error {
 	// go without offload and with default buffers.
 	setupUDPSocket(conn, u.cfg, u.t, true)
 	u.conn.Store(conn)
+	if u.onRotate != nil {
+		u.onRotate(conn) // start the readers of the new socket
+	}
 
-	// The receive loop is parked in a blocking read on the old socket and would sit there
-	// until something arrived on a socket nothing is addressed to any more. Expiring the
-	// deadline returns that read immediately; Recv sees the swap and comes back on the new one.
-	_ = old.SetReadDeadline(time.Now())
-
-	// Hold the old socket open, unread, for a grace period. Closing it at once would make the
-	// kernel answer the peer's in-flight datagrams with ICMP port-unreachable — a loud signal
-	// on a link where the whole point is not to emit any. Open-but-unread absorbs them silently.
+	// The old socket stays open, and its readers keep reading it, for a grace period: the peer
+	// goes on sending to the old port until our first packet from the new one reaches it, a
+	// whole round trip during which everything it sent would otherwise be lost.
 	go func() {
 		time.Sleep(udpRotateGrace)
 		old.Close()
@@ -1212,7 +1218,7 @@ func (u *udpCarrier) rotateOnce() error {
 	return nil
 }
 
-// udpRotateGrace is how long the retired socket stays open to swallow in-flight datagrams.
+// udpRotateGrace is how long the retired socket is still read for in-flight datagrams.
 // Longer than one keepalive interval, so the peer has certainly roamed before it goes.
 const udpRotateGrace = 40 * time.Second
 
@@ -1372,19 +1378,6 @@ func runUDP(cfg *Config, t *Tunnel, tuns []*os.File) {
 	go t.fec.run(c, tuns[0]) // rebuilt packets may enter by any queue
 	go t.runSessions(c, !cfg.dials())
 
-	// Source-port rotation, so no single 5-tuple lives long enough to be blocked for what it
-	// has carried. The dialing end only — the other is the fixed point it is addressed at —
-	// and not under port hopping, which already moves the tuple.
-	if uc, ok := c.(*udpCarrier); ok && cfg.UDPRotate.on() && cfg.dials() && !cfg.Hop.on() {
-		stallNote := ""
-		if st := udpStallAfter(cfg); st > 0 {
-			stallNote = fmt.Sprintf(", and at once after %s with nothing authenticated", st)
-		}
-		log.Printf("udp_rotate on: a fresh carrier source port every ~%ds%s (the destination port never moves)",
-			cfg.UDPRotate.IntervalSec, stallNote)
-		go udpRotateLoop(cfg, t, uc)
-	}
-
 	var probe *probeAgent
 	if t.dpi.enabled() && t.dpi.cfg.Probe != nil && *t.dpi.cfg.Probe {
 		probe = newProbeAgent(t, c, time.Duration(t.dpi.cfg.ProbeSec)*time.Second)
@@ -1422,20 +1415,44 @@ func runUDP(cfg *Config, t *Tunnel, tuns []*os.File) {
 	}
 
 	var wg sync.WaitGroup
-	for i := range tuns {
-		wg.Add(1)
-		go func(tun *os.File) {
-			defer wg.Done()
-			udpReceiveLoop(cfg, t, c, tun, probe, gate)
-		}(tuns[i])
+	// readers starts one receive goroutine per TUN queue on sock (nil: whatever c reads).
+	readers := func(sock *net.UDPConn) {
+		for i := range tuns {
+			wg.Add(1)
+			go func(tun *os.File) {
+				defer wg.Done()
+				udpReceiveLoop(cfg, t, c, tun, probe, gate, sock)
+			}(tuns[i])
+		}
 	}
+	uc, single := c.(*udpCarrier)
+	if !single {
+		readers(nil)
+	} else {
+		readers(uc.sock())
+		uc.onRotate = readers
+	}
+
+	// Source-port rotation, so no single 5-tuple lives long enough to be blocked for what it
+	// has carried. The dialing end only — the other is the fixed point it is addressed at —
+	// and not under port hopping, which already moves the tuple.
+	if single && cfg.UDPRotate.on() && cfg.dials() && !cfg.Hop.on() {
+		stallNote := ""
+		if st := udpStallAfter(cfg); st > 0 {
+			stallNote = fmt.Sprintf(", and at once after %s with nothing authenticated", st)
+		}
+		log.Printf("udp_rotate on: a fresh carrier source port every ~%ds%s (the destination port never moves)",
+			cfg.UDPRotate.IntervalSec, stallNote)
+		go udpRotateLoop(cfg, t, uc)
+	}
+
 	wg.Wait()
 }
 
 // udpReceiveLoop is one receive goroutine: take a datagram off the carrier, authenticate it,
 // and write it to a TUN queue. Several run at once, each with its own reader and opener.
 // gate is non-nil only on a reverse listener (see reverse.go).
-func udpReceiveLoop(cfg *Config, t *Tunnel, c carrier, tun *os.File, probe *probeAgent, gate *helloGate) {
+func udpReceiveLoop(cfg *Config, t *Tunnel, c carrier, tun *os.File, probe *probeAgent, gate *helloGate, sock *net.UDPConn) {
 	// The end that answers the handshake cover: role b normally; under reverse the listener,
 	// which answers only through the gate.
 	answers := !cfg.dials()
@@ -1447,6 +1464,7 @@ func udpReceiveLoop(cfg *Config, t *Tunnel, c carrier, tun *os.File, probe *prob
 	var rd *udpReader
 	if uc != nil {
 		rd = newUDPReader()
+		rd.sock = sock
 	}
 	recv := func() ([]byte, netip.AddrPort, uint8, error) {
 		if uc != nil {
@@ -1459,7 +1477,7 @@ func udpReceiveLoop(cfg *Config, t *Tunnel, c carrier, tun *os.File, probe *prob
 	for {
 		pkt, src, ttl, err := recv()
 		if err == errRotated {
-			continue // the socket moved under us; the replacement is already installed
+			return // this socket was retired and its grace period is over
 		}
 		if err != nil {
 			errs++
