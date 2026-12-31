@@ -52,6 +52,7 @@ func runWS(cfg *Config, t *Tunnel, tuns []*os.File) {
 		if err != nil {
 			log.Fatalf("ws: %v", err)
 		}
+		d.listen = cfg.Listen
 		log.Printf("ws carrier: dialling %s", d.describe())
 		go wsDialLoop(cfg, t, c, d)
 	} else {

@@ -383,6 +383,13 @@ func newICMPCarrier(cfg *Config, t *Tunnel) *icmpCarrier {
 			"CAP_NET_RAW with setcap).", err)
 	}
 	setRawBuffers(fd, cfg.RcvBuf, cfg.SndBuf)
+	// On a server with several addresses, "listen" says which one this tunnel lives on: bound,
+	// the socket sends from it and hears only what is addressed to it.
+	if ip4 := bindIP(cfg.Listen).To4(); ip4 != nil {
+		if err := unix.Bind(fd, &unix.SockaddrInet4{Addr: [4]byte(ip4)}); err != nil {
+			log.Fatalf("binding the ICMP socket to %s failed: %v", ip4, err)
+		}
+	}
 
 	ic := &cfg.ICMP
 	c := &icmpCarrier{

@@ -2,6 +2,24 @@
 
 # تغییرات این نسخه و روش ارتقا
 
+## تست قبل از ساخت تانل (`aestun test`، منوی `b`)
+
+- پینگ، پکت لاس، دانلود، آپلود و پینگ زیر بار، برای هر روش و هر جفت آیپی ایران و خارج، بدون SSH. روی خارج `aestun test server`، روی ایران `aestun test 'توکن'`. تانل فعلی دست نمی‌خورد. [راهنما](README.md#تست-قبل-از-ساخت-تانل)
+- `--local-ip` در نصب: انتخاب آیپی تانل روی سرورهای چندآیپی.
+- `aestun kernel src IP`: همین انتخاب برای تانل کرنلی.
+
+**هر دو سرور را به‌روز کنید** (نسخه قبلی دستور `test` را ندارد):
+
+</div>
+
+```bash
+bash <(wget -qO- https://raw.githubusercontent.com/Mrignored/AE-4/main/install.sh) shortcuts
+install -m 0755 /opt/aestun/aestun-linux-$(dpkg --print-architecture) /usr/local/bin/aestun.new && mv /usr/local/bin/aestun.new /usr/local/bin/aestun
+systemctl restart aestun
+```
+
+<div dir="rtl">
+
 ## بازبینی لو نرفتن و تأخیر
 
 - **tcp:** سلام TLS قبلی مال QUIC بود (`h3` و پارامترهای QUIC روی TCP) و به‌راحتی قابل شناسایی بود؛ حالا همان ClientHello کروم است. هنوز در برابر کاوش فعال ضعیف است؛ `ws` بهتر است.

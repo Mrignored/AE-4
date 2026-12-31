@@ -23,7 +23,6 @@ package main
 
 import (
 	"log"
-	"net"
 	"time"
 )
 
@@ -42,7 +41,9 @@ func tcpDialLoop(cfg *Config, t *Tunnel, c *tcpCarrier) {
 		// Dial the next connection. During this dial the *previous* connection (if any) is
 		// still the active carrier, so traffic keeps flowing until the switch below — that is
 		// the "make" of make-before-break.
-		conn, err := net.DialTimeout("tcp", cfg.Peer, 15*time.Second)
+		nd := dialerFrom(cfg.Listen)
+		nd.Timeout = 15 * time.Second
+		conn, err := nd.Dial("tcp", cfg.Peer)
 		if err != nil {
 			log.Printf("tcp dial failed: %v", err)
 			time.Sleep(3 * time.Second)

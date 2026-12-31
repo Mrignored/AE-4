@@ -423,6 +423,7 @@ up() {
   "$WG" setconf "$IFACE" "$CONF" || { ip link del "$IFACE"; return 1; }
   ip addr add "$([[ $ROLE == a ]] && echo $IP_A || echo $IP_B)/24" dev "$IFACE"
   # Signature and rules first: the first handshake leaves the moment the link comes up.
+  source_on
   signature
   fw add
   [[ $ROLE == a && $ROTATE_MIN != 0 ]] && free_port > "$RUN/port"
@@ -432,10 +433,45 @@ up() {
 
 down() {
   [[ -f "$ENV_FILE" ]] && . "$ENV_FILE" && fw del
+  source_off
   nft delete table ip "$TABLE" 2>/dev/null
   ip link del "$IFACE" 2>/dev/null
   rm -rf "${RUN:?}"
   return 0
+}
+
+# The Iran server may have several addresses: SRC says which one the tunnel leaves from. The
+# socket is the kernel's, so it is chosen by marking its packets and routing the mark.
+SRC_MARK=0x7e58
+SRC_TABLE=30078
+source_off() {
+  ip rule del fwmark "$SRC_MARK" lookup "$SRC_TABLE" 2>/dev/null
+  ip route flush table "$SRC_TABLE" 2>/dev/null
+}
+source_on() {
+  source_off
+  [[ $ROLE == a && -n "${SRC:-}" ]] || return 0
+  local to r dev via
+  to="$(getent ahostsv4 "$PEER_HOST" | awk '{print $1; exit}')"
+  r="$(ip -4 route get "$to" from "$SRC" 2>/dev/null)"
+  dev="$(sed -n 's/.* dev \([^ ]*\).*/\1/p' <<< "$r" | head -1)"
+  via="$(sed -n 's/.* via \([^ ]*\).*/\1/p' <<< "$r" | head -1)"
+  [[ -n "$dev" ]] || { warn "no route from $SRC: using the default address"; return 0; }
+  ip route replace default ${via:+via "$via"} dev "$dev" src "$SRC" table "$SRC_TABLE" &&
+    ip rule add fwmark "$SRC_MARK" lookup "$SRC_TABLE" &&
+    "$WG" set "$IFACE" fwmark "$SRC_MARK" || { source_off; warn "could not select $SRC: using the default address"; }
+}
+
+set_src() { # IP | off
+  load_env || return 1
+  [[ $ROLE == a ]] || { err "run this on the Iran server (it is the side that dials)"; return 1; }
+  local v="${1:-}"
+  if [[ "$v" == off ]]; then v=""
+  elif ! is_ip4 "$v" || ! ip -4 -o addr show | grep -qF " $v/"; then
+    err "use: src IP (one of this server's addresses) | off"; return 1
+  fi
+  if grep -q '^SRC=' "$ENV_FILE"; then set_env SRC "$v"; else echo "SRC=$v" >> "$ENV_FILE"; fi
+  systemctl restart aestun-kernel && msg "Source address: ${v:-default}"
 }
 
 # rotate moves to a new source port. The old one stays accepted until the other server has
@@ -629,6 +665,8 @@ main() {
   case "${1:-menu}" in
     menu) menu ;;
     setup) wizard ;;
+    prepare) build_stack ;; # build and load the module only ("aestun test")
+    src) set_src "${2:-}" ;;
     new) # new a|b IP PORT — without questions
       [[ "${2:-}" =~ ^[ab]$ ]] && is_ip4 "${3:-}" && is_port "${4:-}" || { err "use: kernel new a|b IP PORT"; return 1; }
       setup_new "$2" "$3" "$4" ;;
@@ -643,7 +681,7 @@ main() {
     run) run ;;
     up) up ;;
     down) down ;;
-    *) err "use: setup | join TOKEN | status | test | switch | back | disguise | rotate | uninstall" ; return 1 ;;
+    *) err "use: setup | join TOKEN | status | test | switch | back | disguise | rotate | src | uninstall" ; return 1 ;;
   esac
 }
 

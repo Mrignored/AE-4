@@ -771,6 +771,8 @@ func main() {
 
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "test":
+			os.Exit(runTest(os.Args[2:]))
 		case "keygen":
 			k := make([]byte, 32)
 			if _, err := rand.Read(k); err != nil {

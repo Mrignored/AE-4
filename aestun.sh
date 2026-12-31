@@ -76,7 +76,7 @@ install_shortcuts() {
 # (-config, keygen, dpi-report, ...) goes to the tunnel binary.
 case "\${1-}" in
   kernel) shift; exec bash ${APP_DIR}/kernel.sh "\$@" ;;
-  ""|menu|install|token|status|uninstall|upgrade|peer|ws|reverse|zapret-strategy|build|help|-h|--help)
+  ""|menu|test|install|token|status|uninstall|upgrade|peer|ws|reverse|zapret-strategy|build|help|-h|--help)
     exec bash ${APP_DIR}/aestun.sh "\$@" ;;
 esac
 exec ${BIN_DST} "\$@"
@@ -477,7 +477,7 @@ write_config() {
   "role": "${CFG_ROLE}",
   "key": "${CFG_KEY}",
   "cipher": "${CFG_CIPHER:-aes-gcm}",
-  "listen": "0.0.0.0:${CFG_LISTEN_PORT}",
+  "listen": "${CFG_LISTEN_IP:-0.0.0.0}:${CFG_LISTEN_PORT}",
   "peer": "${CFG_PEER}",
   "transport": "${CFG_TRANSPORT:-udp}",
   "obfs": "${CFG_OBFS:-none}",
@@ -668,6 +668,7 @@ icmp_setup_questions() {
 
 interactive_setup() {
   hdr "aestun tunnel setup"
+  CFG_LISTEN_IP=""
   ensure_deps
   ensure_binary || { pause; return 1; }
 
@@ -3073,6 +3074,7 @@ main_menu() {
     status_line
     cat <<EOF
 
+  ${C}b${N}) Test BEFORE building       <- ping/speed of each method between chosen IPs, no SSH
   ${C}1${N}) Setup / reconfigure tunnel (quick, or advanced wizard)
   ${C}2${N}) Live monitoring dashboard
   ${C}3${N}) Service management (start/stop/restart/...)
@@ -3098,6 +3100,7 @@ main_menu() {
 EOF
     local __c; __c="$(ask 'Choose' '')" || { [[ -n "$PEER" ]] && return; clear; exit 0; }
     case "$__c" in
+      b|B) run_test; pause ;;
       1) setup_choice; pause ;;
       2) monitor ;;
       3) service_menu ;;
@@ -3494,12 +3497,12 @@ PY
 #  Every question has a flag, so the whole thing also runs unattended (no TTY / --yes).
 #  The old wizard is still there: `install --advanced`, or menu 1 -> 2.
 # ---------------------------------------------------------------------------
-QI_ROLE=""; QI_PEER=""; QI_PORT=""; QI_TRANSPORT=""; QI_OBFS=""; QI_SNI=""; QI_CIPHER=""
+QI_ROLE=""; QI_PEER=""; QI_PORT=""; QI_TRANSPORT=""; QI_OBFS=""; QI_SNI=""; QI_CIPHER=""; QI_LOCALIP=""; CFG_LISTEN_IP=""
 QI_KEY=""; QI_TOKEN=""; QI_PUBIP=""; QI_MTU=""; QI_OPT=1; QI_YES=0; QI_ADV=0
 QI_URL=""; QI_CONNECT=""; QI_INSECURE=0
 
 qi_reset() {
-  QI_ROLE=""; QI_PEER=""; QI_PORT=""; QI_TRANSPORT=""; QI_OBFS=""; QI_SNI=""; QI_CIPHER=""
+  QI_ROLE=""; QI_PEER=""; QI_PORT=""; QI_TRANSPORT=""; QI_OBFS=""; QI_SNI=""; QI_CIPHER=""; QI_LOCALIP=""; CFG_LISTEN_IP=""
   QI_KEY=""; QI_TOKEN=""; QI_PUBIP=""; QI_MTU=""; QI_OPT=1; QI_YES=0; QI_ADV=0
   QI_URL=""; QI_CONNECT=""; QI_INSECURE=0
 }
@@ -3537,7 +3540,7 @@ USAGE
 qi_parse() {
   while (( $# )); do
     case "$1" in
-      --role|--peer|--token|--transport|--obfs|--sni|--port|--cipher|--key|--mtu|--public-ip|--url|--connect)
+      --role|--peer|--token|--transport|--obfs|--sni|--port|--cipher|--key|--mtu|--public-ip|--local-ip|--url|--connect)
         (( $# >= 2 )) || { err "$1 needs a value"; return 1; }
         case "$1" in
           --role) QI_ROLE="$2" ;; --peer) QI_PEER="$2" ;; --token) QI_TOKEN="$2" ;;
@@ -3545,6 +3548,7 @@ qi_parse() {
           --port) QI_PORT="$2" ;; --cipher) QI_CIPHER="$2" ;; --key) QI_KEY="$2" ;;
           --mtu) QI_MTU="$2" ;; --public-ip) QI_PUBIP="$2" ;;
           --url) QI_URL="$2" ;; --connect) QI_CONNECT="$2" ;;
+          --local-ip) QI_LOCALIP="$2" ;;
         esac
         shift 2 ;;
       --insecure)    QI_INSECURE=1; shift ;;
@@ -3575,6 +3579,11 @@ detect_public_ip() {
   printf '%s' "$src"
 }
 
+# The addresses this server could put a tunnel on.
+global_ips() { ip -4 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(tun|aet|ae-|wg|awg|docker|br-|veth)/ {sub(/\/.*/,"",$4); print $4}'; }
+has_ip() { [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && global_ips | grep -qxF "$1"; }
+is_public_ip() { case "$1" in 10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 1 ;; esac; }
+
 # token_encode / token_decode — "aestun1:" + url-safe base64 of a small flat JSON object.
 token_encode() { printf 'aestun1:%s' "$(printf '%s' "$1" | base64 -w0 | tr '+/' '-_' | tr -d '=')"; }
 token_decode() {
@@ -3589,6 +3598,7 @@ token_decode() {
 token_make() {
   local extra=""
   [[ -n "${10:-}" ]] && extra=",\"url\":\"${10}\""
+  [[ -n "${11:-}" ]] && extra+=",\"you\":\"${11}\""
   token_encode "$(printf '{"v":1,"role":"%s","ip":"%s","port":%s,"key":"%s","cipher":"%s","transport":"%s","obfs":"%s","sni":"%s","mtu":%s%s}' "${@:1:9}" "$extra")"
 }
 
@@ -3659,6 +3669,12 @@ quick_install() {
     [[ -n "$QI_SNI"       ]] || QI_SNI="$(json_get "$tj" sni)"
     [[ -n "$QI_MTU"       ]] || QI_MTU="$(json_get "$tj" mtu)"
     [[ -n "$QI_URL"       ]] || QI_URL="$(json_get "$tj" url)"
+    # The address the first server dials this one at. With several addresses here the tunnel
+    # must answer from exactly that one, so listen on it.
+    local t_you; t_you="$(json_get "$tj" you)"
+    if [[ -z "$QI_LOCALIP" && -n "$t_you" ]] && has_ip "$t_you" && (( $(global_ips | wc -l) > 1 )); then
+      QI_LOCALIP="$t_you"
+    fi
     rm -f "$tj"
     msg "Join token accepted — this server becomes side '${QI_ROLE}'."
   fi
@@ -3712,6 +3728,11 @@ quick_install() {
   fi
   local connect_re='^[]A-Za-z0-9.:_,[-]+$'
   [[ -z "$QI_CONNECT" || "$QI_CONNECT" =~ $connect_re ]] || { err "Invalid --connect '${QI_CONNECT}'."; return 1; }
+  CFG_LISTEN_IP=""
+  if [[ -n "$QI_LOCALIP" ]]; then
+    has_ip "$QI_LOCALIP" || { err "--local-ip ${QI_LOCALIP} is not an IPv4 address of this server ($(global_ips | paste -sd' '))."; return 1; }
+    CFG_LISTEN_IP="$QI_LOCALIP"
+  fi
   CFG_LISTEN_PORT="${QI_PORT:-$defport}"
   is_port "$CFG_LISTEN_PORT" || { err "Invalid port '${CFG_LISTEN_PORT}'."; return 1; }
   case "$CFG_TRANSPORT" in
@@ -3782,11 +3803,12 @@ quick_install() {
 
   # --- join token for the other server ---
   local pub="$QI_PUBIP"
+  [[ -n "$pub" ]] || { [[ -n "$CFG_LISTEN_IP" ]] && is_public_ip "$CFG_LISTEN_IP" && pub="$CFG_LISTEN_IP"; }
   [[ -n "$pub" ]] || pub="$(detect_public_ip)"
   if (( interactive )) && [[ -z "$QI_PUBIP" ]]; then
     pub="$(ask "This server's address as the OTHER server reaches it" "$pub")"
   fi
-  local tok; tok="$(token_make "$CFG_ROLE" "$pub" "$CFG_LISTEN_PORT" "$CFG_KEY" "$CFG_CIPHER" "$CFG_TRANSPORT" "$CFG_OBFS" "$CFG_SNI" "$CFG_MTU" "$QI_URL")"
+  local tok; tok="$(token_make "$CFG_ROLE" "$pub" "$CFG_LISTEN_PORT" "$CFG_KEY" "$CFG_CIPHER" "$CFG_TRANSPORT" "$CFG_OBFS" "$CFG_SNI" "$CFG_MTU" "$QI_URL" "$QI_PEER")"
 
   printf '\n  %swire%s   %s/%s   %scipher%s %s   %sport%s %s   %ssni%s %s\n' \
     "$D" "$N" "$CFG_TRANSPORT" "$CFG_OBFS" "$D" "$N" "$CFG_CIPHER" "$D" "$N" "$CFG_LISTEN_PORT" "$D" "$N" "$CFG_SNI"
@@ -3809,8 +3831,12 @@ do_token() {
   local role key cipher transport obfs sni mtu port pub
   role="$(json_get "$CONF" role)"; key="$(json_get "$CONF" key)"; cipher="$(json_get "$CONF" cipher)"
   transport="$(json_get "$CONF" transport)"; obfs="$(json_get "$CONF" obfs)"; sni="$(json_get "$CONF" sni)"
-  mtu="$(json_get "$CONF" mtu)"; port="$(json_get "$CONF" listen)"; port="${port##*:}"
-  pub="${QI_PUBIP:-$(detect_public_ip)}"
+  mtu="$(json_get "$CONF" mtu)"; port="$(json_get "$CONF" listen)"
+  local lip="${port%:*}" you; you="$(json_get "$CONF" peer)"; you="${you%:*}"
+  port="${port##*:}"
+  pub="$QI_PUBIP"
+  [[ -n "$pub" ]] || { has_ip "$lip" && is_public_ip "$lip" && pub="$lip"; }
+  [[ -n "$pub" ]] || pub="$(detect_public_ip)"
   local url=""
   if [[ "$transport" == ws ]]; then
     url="$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("ws") or {}).get("url") or "")' "$CONF" 2>/dev/null)"
@@ -3819,7 +3845,7 @@ do_token() {
     if [[ -n "$url" && "$rest" != */* ]] && qi_is_ip "$(qi_url_host "$url")"; then url=""; fi
   fi
   token_make "${role:-a}" "$pub" "${port:-51820}" "$key" "${cipher:-aes-gcm}" "${transport:-udp}" "${obfs:-none}" \
-    "${sni:-www.cloudflare.com}" "${mtu:-1300}" "$url"
+    "${sni:-www.cloudflare.com}" "${mtu:-1300}" "$url" "$you"
   printf '\n'
 }
 
@@ -4368,6 +4394,17 @@ EOF
   done
 }
 
+# run_test ARGS — "aestun test" in the binary. A binary from before the command existed would
+# take the word for nothing and start a tunnel, so it is looked at first.
+run_test() {
+  need_root
+  if ! { [[ -x "$BIN_DST" ]] && grep -qa 'aestun test server' "$BIN_DST"; }; then
+    ensure_deps
+    ensure_binary || return 1
+  fi
+  "$BIN_DST" test "$@"
+}
+
 # =============================================================================
 #  dispatcher
 # =============================================================================
@@ -4392,6 +4429,7 @@ case "${1:-menu}" in
             msg "Commands ready:  aestun (tunnel menu)   dokodemo (port forward)"; exit 0 ;;
   token)    shift; need_root; qi_reset; qi_parse "$@" || exit 1; do_token; exit $? ;;
   status)   do_status; exit $? ;;
+  test)     shift; run_test "$@"; exit $? ;;
   uninstall) shift; need_root
             for _a in "$@"; do
               case "$_a" in
@@ -4411,6 +4449,8 @@ aestun.sh — one file: installer + manager + monitor + zapret + build
   sudo ./aestun.sh install      quick installer: server 1 `install --role iran --peer <ip>`,
                                 server 2 `install --token '<printed by server 1>'`
                                 (`install --help` lists every flag; --advanced = full wizard)
+  aestun test                   BEFORE building: ping/speed of every method between chosen
+                                addresses of the two servers (no SSH; `aestun test --help`)
   sudo ./aestun.sh status       is it up, which wire, is the far end answering, traffic
   sudo ./aestun.sh shortcuts    (re)create the "aestun" and "dokodemo" commands
   sudo ./aestun.sh token        print the join token for this server's tunnel again

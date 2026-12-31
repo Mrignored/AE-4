@@ -241,6 +241,19 @@ else
   echo "  note  skipped (no aestun binary given)"
 fi
 
+echo "== choosing the source address"
+ip -n kta addr add 192.0.2.11/24 dev ea
+srcs() { capture src; on a ping -q -c 10 -i 0.2 10.9.0.2 >/dev/null 2>&1; capture_end
+  ip netns exec ktr tcpdump -nn -r "$W/src.pcap" 'dst host 203.0.113.2' 2>/dev/null | awk '{print $3}' | cut -d. -f1-4 | sort -u | paste -sd,; }
+check "choose the second address" kt a src 192.0.2.11
+check "up again" wait_up 60
+check "packets leave from the chosen address" test "$(srcs)" = 192.0.2.11
+refused() { ! kt a src 198.51.100.9 >/dev/null 2>&1; }
+check "a foreign address is refused" refused
+check "back to the default" kt a src off
+check "up again" wait_up 60
+check "packets leave from the default address" test "$(srcs)" = 192.0.2.1
+ip -n kta addr del 192.0.2.11/24 dev ea
 echo "== through the questions, starting from the inside server"
 printf 'y\n\n1\n203.0.113.2\n2087\n' | kt a setup > "$W/wiz-a.out" 2>&1
 TOKEN="$(cat "$W/a/peer.token" 2>/dev/null)"

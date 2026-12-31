@@ -382,6 +382,8 @@ func headerHasToken(h textproto.MIMEHeader, name, token string) bool {
 // wsDialer opens carrier connections for the dialing end.
 type wsDialer struct {
 	url *url.URL
+	// listen is the config's "listen": its host, if specific, is the address to dial from.
+	listen string
 	// The TCP addresses dialled: ws.connect's list, or the URL's host and port. Measured on the
 	// reference path, one Cloudflare range passed where another on the same network did not, so
 	// a list is tried in turn, starting from the one that worked last.
@@ -570,7 +572,8 @@ func (d *wsDialer) dialAddr(addr string, timeout time.Duration, trace func(strin
 			trace(fmt.Sprintf("%6.1f ms  ", float64(time.Since(t0).Microseconds())/1000) + fmt.Sprintf(format, args...))
 		}
 	}
-	nd := net.Dialer{Timeout: timeout}
+	nd := dialerFrom(d.listen)
+	nd.Timeout = timeout
 	raw, err := nd.Dial("tcp", addr)
 	if err != nil {
 		return nil, err
