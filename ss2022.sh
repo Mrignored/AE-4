@@ -238,7 +238,7 @@ main() {
             if command -v timedatectl >/dev/null && [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == no ]]; then
                 warn "This clock is not NTP-synchronised. Shadowsocks-2022 refuses clients more than 30 s off."
             fi
-            printf '\n  On the IRAN server:  sudo ./dokodemo.sh add %s %s %s\n' "$PORT" "$PORT" "$LISTEN" ;;
+            printf '\n  On the IRAN server:  sudo ./dokodemo.sh install %s %s %s\n' "$PORT" "$PORT" "$LISTEN" ;;
         show)
             show ;;
         remove)

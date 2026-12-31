@@ -3859,7 +3859,7 @@ do_status() {
 
 # setup_choice — menu 1: quick by default, the full wizard on request.
 setup_choice() {
-  printf '\n  %s1%s) Quick setup (recommended: a few answers, or paste a join token)\n' "$C" "$N"
+  printf '\n  %s1%s) Quick setup (recommended: a few answers; a join token: aestun install --token ...)\n' "$C" "$N"
   printf '  %s2%s) Advanced wizard (every option)\n' "$C" "$N"
   printf '  %s3%s) Kernel tunnel (AmneziaWG, a separate tunnel next to this one)\n' "$C" "$N"
   local c; c="$(ask "Choose" "1")" || return 1
