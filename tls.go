@@ -28,6 +28,9 @@ package main
 
 import (
 	"crypto/rand"
+	"log"
+
+	utls "github.com/refraction-networking/utls"
 )
 
 const (
@@ -45,32 +48,50 @@ func tlsRecord(dst []byte, typ byte, version uint16, payload []byte) []byte {
 	return append(dst, payload...)
 }
 
-// buildTLSClientHelloRecord wraps a real TLS 1.3 ClientHello (with the given SNI) in a
-// handshake record, using the legacy record version 0x0301 that real clients send.
+// buildTLSClientHelloRecord is what the dialer opens with: Chrome's own ClientHello for the
+// given server name, in a handshake record with the legacy version 0x0301 real clients send.
+// (The QUIC cover's ClientHello must not be used here: it carries h3 and QUIC transport
+// parameters, which never appear over TCP and so single the connection out.) Should uTLS ever
+// fail to build one, a connection without a hello is preferable to a tell-tale one.
 func buildTLSClientHelloRecord(sni string) []byte {
-	return tlsRecord(nil, tlsRecHandshake, 0x0301, buildClientHello(sni))
+	u := utls.UClient(nil, &utls.Config{ServerName: sni}, utls.HelloChrome_Auto)
+	if err := u.BuildHandshakeState(); err != nil {
+		log.Printf("tcp: cannot build a browser ClientHello: %v", err)
+		return nil
+	}
+	return tlsRecord(nil, tlsRecHandshake, 0x0301, u.HandshakeState.Hello.Raw)
+}
+
+// helloSessionID returns the session id of a ClientHello handshake message, or nil.
+func helloSessionID(hello []byte) []byte {
+	// type(1) length(3) version(2) random(32) session_id_length(1)
+	const at = 1 + 3 + 2 + 32
+	if len(hello) <= at || hello[0] != 0x01 {
+		return nil
+	}
+	n := int(hello[at])
+	if n > 32 || len(hello) < at+1+n {
+		return nil
+	}
+	return hello[at+1 : at+1+n]
 }
 
 // buildTLSServerFlight is what the accepting side sends back: a ServerHello handshake record
 // followed by a ChangeCipherSpec record, the way a TLS 1.3 server begins its response.
-func buildTLSServerFlight() []byte {
-	out := tlsRecord(nil, tlsRecHandshake, 0x0303, buildServerHello())
+func buildTLSServerFlight(clientHello []byte) []byte {
+	out := tlsRecord(nil, tlsRecHandshake, 0x0303, buildServerHello(helloSessionID(clientHello)))
 	return tlsRecord(out, tlsRecChangeCipher, 0x0303, []byte{0x01})
 }
 
-// buildServerHello assembles a structurally valid TLS 1.3 ServerHello handshake message. Like
-// the ClientHello builder in quicinit.go it exists to parse cleanly, nothing more.
-func buildServerHello() []byte {
+// buildServerHello assembles a structurally valid TLS 1.3 ServerHello handshake message that
+// echoes the client's session id, as every TLS 1.3 server must.
+func buildServerHello(sid []byte) []byte {
 	var body []byte
 	body = append(body, 0x03, 0x03) // legacy_version TLS 1.2
 	rnd := make([]byte, 32)
 	rand.Read(rnd)
 	body = append(body, rnd...)
-	// legacy_session_id_echo: a 32-byte value, as a client that offered compatibility mode
-	// would have sent and the server echoes.
-	sid := make([]byte, 32)
-	rand.Read(sid)
-	body = append(body, 0x20)
+	body = append(body, byte(len(sid))) // legacy_session_id_echo
 	body = append(body, sid...)
 	body = append(body, 0x13, 0x01) // cipher_suite TLS_AES_128_GCM_SHA256
 	body = append(body, 0x00)       // legacy_compression_method: null

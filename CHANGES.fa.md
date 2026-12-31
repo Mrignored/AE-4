@@ -2,6 +2,24 @@
 
 # تغییرات این نسخه و روش ارتقا
 
+## بازبینی لو نرفتن و تأخیر
+
+- **tcp:** سلام TLS قبلی مال QUIC بود (`h3` و پارامترهای QUIC روی TCP) و به‌راحتی قابل شناسایی بود؛ حالا همان ClientHello کروم است. هنوز در برابر کاوش فعال ضعیف است؛ `ws` بهتر است.
+- **ws:** گواهی خودامضا حالا ۹۰ روزه، ثابت بین ریستارت‌ها و خودتمدید است (`/var/lib/aestun`). گواهی خودتان (`ws.cert`) بعد از تمدید بدون ریستارت خوانده می‌شود. جواب به درخواست‌های غریبه شبیه nginx است.
+- **تأخیر زیر بار در tcp و ws:** صف تانل محدود شد؛ در تست، پینگ tcp هنگام دانلود از حدود ۵۰۰ به حدود ۲۶۰ میلی‌ثانیه رسید با همان سرعت.
+
+هر دو سرور را به‌روز کنید:
+
+</div>
+
+```bash
+bash <(wget -qO- https://raw.githubusercontent.com/Mrignored/AE-4/main/install.sh) shortcuts
+install -m 0755 /opt/aestun/aestun-linux-amd64 /usr/local/bin/aestun.new && mv /usr/local/bin/aestun.new /usr/local/bin/aestun
+systemctl restart aestun
+```
+
+<div dir="rtl">
+
 ## تانل کرنلی لایه‌ای (منوی `k`)
 
 تانل دومی کنار aestun، کاملاً داخل کرنل (وایرگارد با لایهٔ مخفی‌سازی AmneziaWG). رابط و آدرس خودش را دارد (`ae-k0`، `10.9.0.x`) و به تانل فعلی دست نمی‌زند.

@@ -73,7 +73,7 @@ func tcpAdmit(t *Tunnel, conn net.Conn) bool {
 			// Answer a ClientHello with ServerHello + ChangeCipherSpec, as a TLS server would.
 			if hdr[0] == tlsRecHandshake && !answered {
 				answered = true
-				if _, err := conn.Write(buildTLSServerFlight()); err != nil {
+				if _, err := conn.Write(buildTLSServerFlight(body)); err != nil {
 					return false
 				}
 			}

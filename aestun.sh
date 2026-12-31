@@ -737,6 +737,8 @@ interactive_setup() {
   printf '        with 0.4%% loss. Needs CAP_NET_RAW and takes no obfs and no port hopping.\n'
   printf '  %sws%s  : WebSocket over TLS (looks like HTTPS), direct or through a CDN. A stream like\n' "$C" "$N"
   printf '        tcp. Needs NO certificate from you: the listening end makes a self-signed one.\n'
+  printf '  Against active probing: ws is the better of the two (real TLS); tcp only looks like TLS\n'
+  printf '  to a passive filter. Hardest to tell apart: ws with your own domain and real certificate.\n'
   CFG_TRANSPORT="$(ask "Transport (udp/tcp/icmp/ws)" "udp")"
   case "$CFG_TRANSPORT" in
     udp|tcp|icmp|ws) ;;

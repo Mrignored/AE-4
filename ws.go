@@ -671,25 +671,19 @@ type wsServer struct {
 
 func newWSServer(c *WSConfig, t *Tunnel, tune func(net.Conn)) (*wsServer, error) {
 	s := &wsServer{t: t, path: wsPath(c, t.psk), tune: tune, slots: make(chan struct{}, 256)}
-	var cert tls.Certificate
-	var err error
-	if c.Cert != "" || c.CertKey != "" {
-		cert, err = tls.LoadX509KeyPair(c.Cert, c.CertKey)
-		if err != nil {
-			return nil, fmt.Errorf("ws.cert/ws.cert_key: %w", err)
-		}
-		s.certDesc = c.Cert
-	} else {
-		name := wsCertName(c)
-		if cert, err = wsSelfSigned(name); err != nil {
-			return nil, err
-		}
-		s.certDesc = "self-signed for " + name
+	name := wsCertName(c)
+	certs, err := newWSCertSource(c.Cert, c.CertKey, name)
+	if err != nil {
+		return nil, fmt.Errorf("ws certificate: %w", err)
+	}
+	s.certDesc = c.Cert
+	if c.Cert == "" {
+		s.certDesc = "self-signed for " + name + ", renewed automatically"
 	}
 	s.tlsCfg = &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{"http/1.1"},
-		MinVersion:   tls.VersionTLS12,
+		GetCertificate: certs.get,
+		NextProtos:     []string{"http/1.1"},
+		MinVersion:     tls.VersionTLS12,
 	}
 	return s, nil
 }
@@ -731,7 +725,7 @@ func wsSelfSigned(name string) (tls.Certificate, error) {
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: name},
 		NotBefore:             now.Add(-time.Hour),
-		NotAfter:              now.AddDate(10, 0, 0),
+		NotAfter:              now.Add(wsCertLife),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
@@ -795,18 +789,28 @@ func (s *wsServer) upgradeKey(r *wsRequest) (string, bool) {
 	return key, true
 }
 
-// wsNotFound is what anything other than the tunnel's upgrade gets: nginx's own 404, byte for
-// byte apart from the date, so the port reads as an ordinary web server with nothing at that URL.
-func wsNotFound() string {
-	const body = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n" +
-		"<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
-	return "HTTP/1.1 404 Not Found\r\n" +
+// wsErrorPage is nginx's own error response, byte for byte apart from the date.
+func wsErrorPage(status, detail string) string {
+	body := "<html>\r\n<head><title>" + status
+	if detail != "" {
+		body = "<html>\r\n<head><title>400 " + detail
+	}
+	body += "</title></head>\r\n<body>\r\n<center><h1>" + status + "</h1></center>\r\n"
+	if detail != "" {
+		body += "<center>" + detail + "</center>\r\n"
+	}
+	body += "<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
+	return "HTTP/1.1 " + status + "\r\n" +
 		"Server: nginx\r\n" +
 		"Date: " + time.Now().UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT") + "\r\n" +
 		"Content-Type: text/html\r\n" +
 		"Content-Length: " + strconv.Itoa(len(body)) + "\r\n" +
 		"Connection: close\r\n\r\n" + body
 }
+
+// wsNotFound is what anything other than the tunnel's upgrade gets over TLS, so the port reads
+// as an ordinary web server with nothing at that URL.
+func wsNotFound() string { return wsErrorPage("404 Not Found", "") }
 
 // addrPortOf turns a socket address into the observer's key, unmapped like every other source.
 func addrPortOf(a net.Addr) netip.AddrPort {
@@ -867,13 +871,20 @@ func (s *wsServer) admit(raw net.Conn) (*wsConn, error) {
 	if err != nil {
 		if req.line != "" {
 			s.t.dpi.observeStranger(evProbeHTTP, src, []byte(req.line), 0, "")
+			// nginx answers a request it cannot parse; silence would set this port apart.
+			io.WriteString(conn, wsErrorPage("400 Bad Request", ""))
 		}
 		return nil, errWSRejected
 	}
 	visitor := wsVisitor(req.hdr, src)
 	key, ok := s.upgradeKey(req)
 	if !ok {
-		io.WriteString(conn, wsNotFound())
+		reply := wsNotFound()
+		if first[0] != 0x16 {
+			// A web server with TLS on this port says exactly this to a plain request.
+			reply = wsErrorPage("400 Bad Request", "The plain HTTP request was sent to HTTPS port")
+		}
+		io.WriteString(conn, reply)
 		s.t.dpi.observeStranger(evProbeHTTP, visitor, []byte(req.line), 0, req.host)
 		return nil, errWSRejected
 	}

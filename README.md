@@ -509,7 +509,7 @@ apart from the date, and goes to the DPI observer (`probe.http` for a request on
 `probe.websocket` for an upgrade on the right path that does not authenticate). The listener
 speaks TLS and plain HTTP on the same port, told apart by the first byte, so it works behind every
 Cloudflare SSL mode: Flexible (plain HTTP to the origin), Full (any certificate — a self-signed
-one is made at start-up) and Full (strict) (`ws.cert` / `ws.cert_key`, e.g. a Cloudflare
+one is made, kept in /var/lib/aestun and renewed) and Full (strict) (`ws.cert` / `ws.cert_key`, e.g. a Cloudflare
 Origin CA certificate).
 
 **The dialler** sends its announcement — an empty keepalive — on a new connection *before*
@@ -1563,4 +1563,20 @@ unsigned module will not load.
 Tested with `test/kernel.sh` on an Ubuntu 6.8 kernel in a virtual machine, with 40 ms delay each
 way and drop-by-default firewalls; the module also compiles against Ubuntu 22.04's 5.15 headers.
 Not tested: other distributions, throughput, and any real censored path.
+
+### Detectability: what was checked, and what it cannot promise
+
+No disguise is guaranteed against filtering. What a prober connecting to the server gets:
+
+| Transport | Answer to a stranger | Weak point |
+|---|---|---|
+| `ws` | real TLS 1.3, then nginx's `404` / `400` | the TLS stack is Go's, not nginx's; a self-signed certificate is visible to anyone who asks for it |
+| `tcp` | a ServerHello, then nothing | **fails an active probe**: no certificate, the handshake never completes |
+| `udp`, kernel tunnel | silence | unrecognised UDP can be throttled as such |
+| `icmp` | ordinary echo behaviour | easy to spot by volume |
+
+The safest setup of the ones here: `ws` with your own domain and a real certificate
+(`ws.cert` / `ws.cert_key`; renewed files are picked up without a restart), ideally behind a CDN.
+Avoid presenting a large company's name (such as the default `www.cloudflare.com`) from an
+address that is not theirs.
 

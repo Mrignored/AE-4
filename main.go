@@ -70,12 +70,24 @@ func runCmd(args ...string) error {
 	return nil
 }
 
+// streamTxQueueMax bounds the tunnel device's queue on the stream carriers. When the one
+// connection is full, everything waits in this queue: at 1000 packets a download added about
+// half a second to the ping on a 20 Mbit/s path, at 200 about half that, at the same speed.
+const streamTxQueueMax = 200
+
+func txQueueLen(cfg *Config) int {
+	if (cfg.Transport == "tcp" || cfg.Transport == "ws") && cfg.TxQueueLen > streamTxQueueMax {
+		return streamTxQueueMax
+	}
+	return cfg.TxQueueLen
+}
+
 func configureIface(cfg *Config, ifname string) {
 	if err := runCmd("ip", "link", "set", "dev", ifname, "mtu", strconv.Itoa(cfg.MTU)); err != nil {
 		log.Printf("warning: setting MTU failed: %v", err)
 	}
-	if cfg.TxQueueLen > 0 {
-		if err := runCmd("ip", "link", "set", "dev", ifname, "txqueuelen", strconv.Itoa(cfg.TxQueueLen)); err != nil {
+	if q := txQueueLen(cfg); q > 0 {
+		if err := runCmd("ip", "link", "set", "dev", ifname, "txqueuelen", strconv.Itoa(q)); err != nil {
 			log.Printf("warning: setting txqueuelen failed: %v", err)
 		}
 	}
@@ -366,6 +378,9 @@ type tcpCarrier struct {
 // out of sync and the only safe recovery is to drop the connection and start a fresh one.
 var errTLSDesync = fmt.Errorf("tls framing desynchronised")
 
+// carrierNotSentLowat is how much unsent data a carrier socket may hold.
+const carrierNotSentLowat = 128 << 10
+
 // carrierCC is the congestion control applied to carrier sockets; set once from config.
 var (
 	carrierCC string
@@ -383,6 +398,15 @@ func setTCPOpts(c net.Conn) {
 	tc.SetNoDelay(true)
 	tc.SetKeepAlive(true)
 	tc.SetKeepAlivePeriod(30 * time.Second)
+
+	// Without a limit the socket swallows megabytes it cannot send yet, and every packet behind
+	// them waits: a full download then adds hundreds of milliseconds to the tunnel's ping. With
+	// it the backlog stays in the tunnel device's queue, where fq_codel can keep it short.
+	if rc, err := tc.SyscallConn(); err == nil {
+		rc.Control(func(fd uintptr) {
+			unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, carrierNotSentLowat)
+		})
+	}
 
 	if carrierCC == "" {
 		return
